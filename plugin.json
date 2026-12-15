@@ -10,6 +10,9 @@
     "Check my local Pi setup and available models"
   ],
   "author": {
-    "name": "lvjg"
-  }
+    "name": "lvjg",
+    "url": "https://github.com/lvjg"
+  },
+  "homepage": "https://github.com/lvjg/pi-plugin-agy",
+  "repository": "https://github.com/lvjg/pi-plugin-agy"
 }

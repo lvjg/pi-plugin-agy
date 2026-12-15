@@ -25,12 +25,18 @@ An Antigravity-native plugin that dispatches local [Pi coding agent](https://pi.
 
 ## Installation
 
-Install directly from this repository directory using the standard Antigravity plugin CLI:
+Install directly from GitHub with the Antigravity CLI:
+
+```bash
+agy plugin install https://github.com/lvjg/pi-plugin-agy
+agy plugin list
+```
+
+Or install from a local clone:
 
 ```bash
 agy plugin validate --strict .
 agy plugin install .
-agy plugin list
 ```
 
 ## Tools (`pi-bridge_runtime`)
