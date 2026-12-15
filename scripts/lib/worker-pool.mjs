@@ -32,6 +32,18 @@ function assertExistingDirectory(cwd) {
   }
 }
 
+function canonicalFileKey(filePath) {
+  if (!filePath || typeof filePath !== "string") {
+    return null;
+  }
+  const resolved = path.resolve(filePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 export class PiJobManager {
   constructor(options = {}) {
     const resolvedBin = resolvePiBin(options.piBin);
@@ -48,6 +60,7 @@ export class PiJobManager {
 
     this.activeJobs = new Map(); // jobId -> { record, worker }
     this.busySessions = new Set(); // sessionId currently acquiring or running
+    this.busySessionFiles = new Set(); // canonical sessionFile currently acquiring or running
     this.warmWorkers = new Map(); // sessionId -> { worker, sessionFile, lastUsedAt, timer }
   }
 
@@ -59,6 +72,32 @@ export class PiJobManager {
     for (const entry of this.activeJobs.values()) {
       if (entry.record.sessionId === sessionId) {
         return entry;
+      }
+    }
+    return null;
+  }
+
+  findActiveJobBySessionFile(fileKey) {
+    if (!fileKey) {
+      return null;
+    }
+    for (const entry of this.activeJobs.values()) {
+      const entryKey = canonicalFileKey(entry.record.sessionFile);
+      if (entryKey && entryKey === fileKey) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  findWarmSessionIdByFile(fileKey) {
+    if (!fileKey) {
+      return null;
+    }
+    for (const [sessionId, entry] of this.warmWorkers.entries()) {
+      const entryKey = canonicalFileKey(entry.sessionFile ?? entry.worker?.sessionFile);
+      if (entryKey && entryKey === fileKey) {
+        return sessionId;
       }
     }
     return null;
@@ -159,8 +198,11 @@ export class PiJobManager {
     const desiredProfileKey = computeLaunchProfileKey({ ...config, sessionPath: null });
     let resumePath = requestedSessionFile ? path.resolve(requestedSessionFile) : null;
 
-    if (requestedSessionId) {
-      const warm = this.detachWarmWorker(requestedSessionId);
+    const warmLookupId =
+      requestedSessionId ?? (resumePath ? this.findWarmSessionIdByFile(canonicalFileKey(resumePath)) : null);
+
+    if (warmLookupId) {
+      const warm = this.detachWarmWorker(warmLookupId);
       if (warm) {
         if (warm.worker.isAlive) {
           const warmProfileWithoutSession = computeLaunchProfileKey({
@@ -168,10 +210,19 @@ export class PiJobManager {
             sessionPath: null
           });
           if (warmProfileWithoutSession === desiredProfileKey) {
-            await warm.worker.applyRuntimeOverrides({
-              model: config.model,
-              thinking: config.thinking
-            });
+            try {
+              await warm.worker.applyRuntimeOverrides({
+                model: config.model,
+                thinking: config.thinking
+              });
+            } catch (err) {
+              if (err?.recoverable && warm.worker.isAlive && !warm.worker.isBusy) {
+                this.parkWarmWorker(warm.worker);
+              } else {
+                await warm.worker.close().catch(() => {});
+              }
+              throw err;
+            }
             return { worker: warm.worker, reusedWarm: true, coldResumed: false };
           }
           // Launch profile changed (e.g. mode/tools/systemPrompt): close warm worker and cold-resume its sessionFile.
@@ -181,9 +232,10 @@ export class PiJobManager {
           resumePath = resumePath ?? warm.sessionFile;
         }
       }
-      if (!resumePath) {
-        resumePath = this.resolvePersistedSessionFile(requestedSessionId);
-      }
+    }
+
+    if (requestedSessionId && !resumePath) {
+      resumePath = this.resolvePersistedSessionFile(requestedSessionId);
     }
 
     if (!resumePath || !fs.existsSync(resumePath)) {
@@ -267,33 +319,79 @@ export class PiJobManager {
       }
     }
 
-    if (requestedSessionId) {
-      if (this.busySessions.has(requestedSessionId) || this.findActiveJobBySession(requestedSessionId)) {
-        const active = this.findActiveJobBySession(requestedSessionId);
+    const heldSessionLocks = new Set();
+    const heldFileLocks = new Set();
+
+    const lockSession = (sessionId) => {
+      if (!sessionId || heldSessionLocks.has(sessionId)) {
+        return;
+      }
+      const active = this.findActiveJobBySession(sessionId);
+      if (active) {
         throw new Error(
-          active
-            ? `Session '${requestedSessionId}' is currently running in job '${active.record.jobId}'. Use pi_steer or pi_abort instead.`
-            : `Session '${requestedSessionId}' is currently busy.`
+          `Session '${sessionId}' is currently running in job '${active.record.jobId}'. Use pi_steer or pi_abort instead.`
         );
       }
-      this.busySessions.add(requestedSessionId);
-    }
+      if (this.busySessions.has(sessionId)) {
+        throw new Error(`Session '${sessionId}' is currently busy.`);
+      }
+      this.busySessions.add(sessionId);
+      heldSessionLocks.add(sessionId);
+    };
+
+    const lockSessionFile = (filePath) => {
+      const fileKey = canonicalFileKey(filePath);
+      if (!fileKey || heldFileLocks.has(fileKey)) {
+        return;
+      }
+      const active = this.findActiveJobBySessionFile(fileKey);
+      if (active) {
+        throw new Error(
+          `Session file '${filePath}' is currently running in job '${active.record.jobId}'. Use pi_steer or pi_abort instead.`
+        );
+      }
+      if (this.busySessionFiles.has(fileKey)) {
+        throw new Error(`Session file '${filePath}' is currently busy.`);
+      }
+      this.busySessionFiles.add(fileKey);
+      heldFileLocks.add(fileKey);
+    };
 
     const jobId = generateJobId();
     const createdAt = new Date().toISOString();
     let worker = null;
-    let acquiredSessionId = requestedSessionId;
     let reusedWarm = false;
     let coldResumed = false;
 
     try {
+      if (requestedSessionId) {
+        lockSession(requestedSessionId);
+        const knownFile =
+          this.warmWorkers.get(requestedSessionId)?.sessionFile ??
+          this.resolvePersistedSessionFile(requestedSessionId);
+        if (knownFile) {
+          lockSessionFile(knownFile);
+        }
+      }
+      if (requestedSessionFile) {
+        lockSessionFile(requestedSessionFile);
+        const warmSessionId = this.findWarmSessionIdByFile(canonicalFileKey(requestedSessionFile));
+        if (warmSessionId) {
+          lockSession(warmSessionId);
+        }
+      }
+
       const acquired = await this.acquireWorker(config, requestedSessionId, requestedSessionFile);
       worker = acquired.worker;
       reusedWarm = acquired.reusedWarm;
       coldResumed = acquired.coldResumed;
-      acquiredSessionId = worker.sessionId ?? requestedSessionId;
-      if (acquiredSessionId) {
-        this.busySessions.add(acquiredSessionId);
+
+      // Secondary lock verification after worker reports authoritative sessionId and sessionFile.
+      if (worker.sessionId) {
+        lockSession(worker.sessionId);
+      }
+      if (worker.sessionFile) {
+        lockSessionFile(worker.sessionFile);
       }
 
       const record = {
@@ -406,11 +504,11 @@ export class PiJobManager {
       }
       throw err;
     } finally {
-      if (requestedSessionId) {
-        this.busySessions.delete(requestedSessionId);
+      for (const sessionId of heldSessionLocks) {
+        this.busySessions.delete(sessionId);
       }
-      if (acquiredSessionId) {
-        this.busySessions.delete(acquiredSessionId);
+      for (const fileKey of heldFileLocks) {
+        this.busySessionFiles.delete(fileKey);
       }
     }
   }

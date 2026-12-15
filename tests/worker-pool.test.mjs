@@ -6,6 +6,7 @@ import process from "node:process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { isProcessAlive } from "../scripts/lib/process.mjs";
 import { PiJobManager } from "../scripts/lib/worker-pool.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/fake-pi-rpc.mjs", import.meta.url));
@@ -183,6 +184,135 @@ test("PiJobManager runs concurrent jobs, warns on concurrent writes, supports st
     assert.equal(setupInfo.ready, true);
     assert.equal(setupInfo.version, "1.10.0-fake");
     assert.equal(setupInfo.availableModelsCount, 4);
+  } finally {
+    await manager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PiJobManager recovers warm worker on override failure and enforces sessionFile concurrency & cleanup", async () => {
+  const tmpDir = makeTempDir("pi-pool-regression-");
+  const stateDir = path.join(tmpDir, "state");
+  const sessionDir = path.join(tmpDir, "sessions");
+  const manager = new PiJobManager({
+    piBin: process.execPath,
+    piBinArgsPrefix: [FIXTURE],
+    stateDir,
+    sessionDir,
+    idleTtlMs: 30_000,
+    maxWarmWorkers: 2
+  });
+
+  try {
+    // 1. Turn 1 creates a warm worker
+    const t1 = await manager.runTask({
+      prompt: "base turn",
+      cwd: tmpDir,
+      mode: "read-only",
+      conversationId: "conv-reg"
+    });
+    const pid1 = JSON.parse(t1.output).pid;
+    assert.equal(manager.getStatus({ conversationId: "conv-reg" }).warmWorkerCount, 1);
+
+    // 2. Recoverable override validation error re-parks warm worker instead of leaking it
+    await assert.rejects(
+      () =>
+        manager.runTask({
+          prompt: "bad model",
+          cwd: tmpDir,
+          mode: "read-only",
+          sessionId: t1.sessionId,
+          model: "shared-model",
+          conversationId: "conv-reg"
+        }),
+      /Ambiguous model 'shared-model'/
+    );
+    assert.equal(manager.getStatus({ conversationId: "conv-reg" }).warmWorkerCount, 1);
+
+    // 3. sessionFile-only resume with same profile reuses the parked warm worker (same PID)
+    const t2 = await manager.runTask({
+      prompt: "resume by file only",
+      cwd: tmpDir,
+      mode: "read-only",
+      sessionFile: t1.sessionFile,
+      conversationId: "conv-reg"
+    });
+    assert.equal(t2.reusedWarm, true);
+    assert.equal(JSON.parse(t2.output).pid, pid1);
+
+    // 4. sessionFile-only resume with changed mode closes old warm worker and cold-resumes
+    const t3 = await manager.runTask({
+      prompt: "resume by file with write mode",
+      cwd: tmpDir,
+      mode: "workspace-write",
+      sessionFile: t1.sessionFile,
+      conversationId: "conv-reg"
+    });
+    const pid2 = JSON.parse(t3.output).pid;
+    assert.equal(t3.coldResumed, true);
+    assert.notEqual(pid2, pid1);
+    assert.equal(isProcessAlive(pid1), false);
+
+    // 5. Concurrent sessionFile and sessionId callers are rejected without releasing the running job's lock
+    const slowRun = manager.runTask({
+      prompt: "SLOW:250",
+      cwd: tmpDir,
+      mode: "workspace-write",
+      sessionFile: t1.sessionFile,
+      conversationId: "conv-reg"
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    await assert.rejects(
+      () =>
+        manager.runTask({
+          prompt: "dup by file",
+          cwd: tmpDir,
+          mode: "workspace-write",
+          sessionFile: t1.sessionFile,
+          conversationId: "conv-reg"
+        }),
+      /currently (running|busy)/
+    );
+
+    await assert.rejects(
+      () =>
+        manager.runTask({
+          prompt: "dup by id",
+          cwd: tmpDir,
+          mode: "workspace-write",
+          sessionId: t1.sessionId,
+          conversationId: "conv-reg"
+        }),
+      /currently (running|busy)/
+    );
+
+    // Still locked after rejected callers ran their finally blocks!
+    await assert.rejects(
+      () =>
+        manager.runTask({
+          prompt: "second dup by file",
+          cwd: tmpDir,
+          mode: "workspace-write",
+          sessionFile: t1.sessionFile,
+          conversationId: "conv-reg"
+        }),
+      /currently (running|busy)/
+    );
+
+    const slowRes = await slowRun;
+    assert.equal(slowRes.status, "completed");
+
+    // Lock cleanly released after slowRun finishes
+    const afterRes = await manager.runTask({
+      prompt: "after slow finished",
+      cwd: tmpDir,
+      mode: "workspace-write",
+      sessionFile: t1.sessionFile,
+      conversationId: "conv-reg"
+    });
+    assert.equal(afterRes.status, "completed");
+    assert.equal(afterRes.reusedWarm, true);
   } finally {
     await manager.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -635,9 +635,11 @@ export class PiRpcWorker {
     }
 
     if (targetThinking && !VALID_THINKING_LEVELS.has(targetThinking)) {
-      throw new Error(
+      const err = new Error(
         `Invalid thinking level '${targetThinking}'. Expected one of: ${[...VALID_THINKING_LEVELS].join(", ")}.`
       );
+      err.recoverable = true;
+      throw err;
     }
 
     if (targetModel) {
@@ -664,16 +666,20 @@ export class PiRpcWorker {
           if (exactMatches.length === 1) {
             matched = exactMatches[0];
           } else if (exactMatches.length > 1) {
-            throw new Error(
+            const err = new Error(
               `Ambiguous model '${targetModel}' across providers: ${exactMatches
                 .map((m) => `${m.provider}/${m.id}`)
                 .join(", ")}. Specify '<provider>/<model>'.`
             );
+            err.recoverable = true;
+            throw err;
           }
         }
 
         if (!matched) {
-          throw new Error(`Model '${targetModel}' is not available in this pi session.`);
+          const err = new Error(`Model '${targetModel}' is not available in this pi session.`);
+          err.recoverable = true;
+          throw err;
         }
         await this.request(
           { type: "set_model", provider: matched.provider, modelId: matched.id },
@@ -702,12 +708,33 @@ export class PiRpcWorker {
     const timeoutMs = options.timeoutMs ?? 600_000;
     const signal = options.signal;
 
+    // Fast-fail if already aborted before dispatching any RPC command or arming timers.
+    if (signal?.aborted) {
+      return {
+        status: "aborted",
+        aborted: true,
+        disposition: null,
+        error: "Aborted before prompt was dispatched.",
+        output: "",
+        durationMs: Date.now() - startedAtMs,
+        sessionId: this.sessionId,
+        sessionFile: this.sessionFile,
+        model: formatModelLabel(this.state?.model),
+        thinkingLevel: this.state?.thinkingLevel ?? null,
+        stats: null,
+        toolSummary: {},
+        touchedFiles: [],
+        recentEvents: [],
+        warnings: []
+      };
+    }
+
     let resolveSettled;
     const settledPromise = new Promise((resolve) => {
       resolveSettled = resolve;
     });
 
-    this.activeTurn = {
+    const turn = {
       startedAtMs,
       settled: false,
       abortedBy: null,
@@ -722,40 +749,42 @@ export class PiRpcWorker {
       lastAssistantMessage: null,
       onUpdate: options.onUpdate
     };
+    this.activeTurn = turn;
+
+    const markTurnSettled = (payload) => {
+      if (!turn.settled) {
+        turn.settled = true;
+        turn.resolveSettled(payload);
+      }
+    };
 
     let timeoutTimer = null;
     const onSignalAbort = () => {
-      if (this.activeTurn && !this.activeTurn.settled) {
-        this.activeTurn.abortedBy = "signal";
-        void this.abortAndWait(5_000);
+      if (this.activeTurn === turn && !turn.settled) {
+        turn.abortedBy = "signal";
+        void this.abortAndWait(5_000, turn);
       }
     };
 
     if (signal) {
-      if (signal.aborted) {
-        onSignalAbort();
-      } else {
-        signal.addEventListener("abort", onSignalAbort, { once: true });
-      }
+      signal.addEventListener("abort", onSignalAbort, { once: true });
     }
 
     try {
-      if (this.activeTurn.abortedBy === "signal") {
-        throw new Error("Aborted before prompt was dispatched.");
-      }
-
       const promptRes = await this.request({ type: "prompt", message }, 30_000);
       const disposition = promptRes?.disposition ?? "started";
 
       let settledResult = { aborted: false, exited: false, exitError: null };
 
-      if (disposition !== "handled") {
+      if (disposition === "handled") {
+        markTurnSettled(settledResult);
+      } else {
         if (timeoutMs > 0) {
           timeoutTimer = setTimeout(() => {
-            if (this.activeTurn && !this.activeTurn.settled) {
-              this.activeTurn.abortedBy = "timeout";
+            if (this.activeTurn === turn && !turn.settled) {
+              turn.abortedBy = "timeout";
               this.recordTurnWarning(`Turn exceeded timeout (${Math.round(timeoutMs / 1000)}s); sending abort.`);
-              void this.abortAndWait(5_000);
+              void this.abortAndWait(5_000, turn);
             }
           }, timeoutMs);
           timeoutTimer.unref?.();
@@ -785,15 +814,15 @@ export class PiRpcWorker {
       }
 
       const snapshot = this.getActiveTurnSnapshot();
-      const lastMsg = this.activeTurn.lastAssistantMessage;
-      const abortedBy = this.activeTurn.abortedBy;
+      const lastMsg = turn.lastAssistantMessage;
+      const abortedBy = turn.abortedBy;
       const durationMs = Date.now() - startedAtMs;
 
       let status = "completed";
       let error = null;
       let aborted = false;
 
-      if (settledResult.exited && this.activeTurn.exitedUnexpectedly) {
+      if (settledResult.exited && turn.exitedUnexpectedly) {
         status = "failed";
         error = settledResult.exitError || "pi RPC worker exited unexpectedly.";
       } else if (abortedBy === "timeout") {
@@ -833,8 +862,8 @@ export class PiRpcWorker {
         warnings: []
       };
       return {
-        status: this.activeTurn?.abortedBy ? "aborted" : "failed",
-        aborted: Boolean(this.activeTurn?.abortedBy),
+        status: turn.abortedBy ? "aborted" : "failed",
+        aborted: Boolean(turn.abortedBy),
         disposition: null,
         error: safeErrorMessage(err),
         output: "",
@@ -856,7 +885,14 @@ export class PiRpcWorker {
       if (signal) {
         signal.removeEventListener("abort", onSignalAbort);
       }
-      this.activeTurn = null;
+      markTurnSettled({
+        aborted: Boolean(turn.abortedBy),
+        exited: !this.isAlive,
+        exitError: turn.exitError
+      });
+      if (this.activeTurn === turn) {
+        this.activeTurn = null;
+      }
     }
   }
 
@@ -868,15 +904,17 @@ export class PiRpcWorker {
     return this.request({ type, message }, 10_000);
   }
 
-  async abortAndWait(graceMs = 5_000) {
-    if (this.activeTurn && !this.activeTurn.abortedBy) {
-      this.activeTurn.abortedBy = "explicit";
+  async abortAndWait(graceMs = 5_000, targetTurn = this.activeTurn) {
+    const turn = targetTurn;
+    if (!turn || turn.settled || this.activeTurn !== turn) {
+      return { settled: true, forcedClose: false };
+    }
+    if (!turn.abortedBy) {
+      turn.abortedBy = "explicit";
     }
     if (!this.isAlive) {
       return { settled: true, forcedClose: false };
     }
-
-    const waitPromise = this.activeTurn ? this.activeTurn.settledPromise : Promise.resolve({ aborted: true });
 
     try {
       await this.request({ type: "abort" }, Math.min(graceMs, 5_000));
@@ -884,22 +922,33 @@ export class PiRpcWorker {
       // Ignore abort RPC error and fall through to forced close if still stuck.
     }
 
-    let settledInTime = false;
-    await Promise.race([
-      waitPromise.then(() => {
-        settledInTime = true;
-      }),
-      new Promise((resolve) => {
-        const timer = setTimeout(resolve, graceMs);
-        timer.unref?.();
-      })
-    ]);
+    if (turn.settled || this.activeTurn !== turn) {
+      return { settled: true, forcedClose: false };
+    }
 
-    if (!settledInTime && this.isAlive) {
+    let settledInTime = false;
+    let graceTimer = null;
+    try {
+      await Promise.race([
+        turn.settledPromise.then(() => {
+          settledInTime = true;
+        }),
+        new Promise((resolve) => {
+          graceTimer = setTimeout(resolve, graceMs);
+          graceTimer.unref?.();
+        })
+      ]);
+    } finally {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+      }
+    }
+
+    if (!settledInTime && this.isAlive && this.activeTurn === turn && !turn.settled) {
       await this.close({ forceAfterMs: 1_500 });
       return { settled: false, forcedClose: true };
     }
-    return { settled: settledInTime, forcedClose: false };
+    return { settled: settledInTime || turn.settled, forcedClose: false };
   }
 
   async close({ forceAfterMs = 3_000 } = {}) {

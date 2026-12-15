@@ -184,3 +184,51 @@ test("PiRpcWorker supports steer, abort, timeout abort, and hung-abort forced cl
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("PiRpcWorker pre-aborted signal and handled disposition do not leave dangling kill timers", async () => {
+  const tmpDir = makeTempDir("pi-worker-abort-safety-");
+  const sessionDir = path.join(tmpDir, "sessions");
+  const worker = new PiRpcWorker({
+    piBin: process.execPath,
+    piBinArgsPrefix: [FIXTURE],
+    config: { cwd: tmpDir, mode: "read-only", sessionDir }
+  });
+
+  try {
+    await worker.start();
+
+    // Pre-aborted signal returns immediately without arming abortAndWait kill timers
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const res1 = await worker.runPrompt("should not run", { signal: preAborted.signal });
+    assert.equal(res1.status, "aborted");
+    assert.equal(res1.aborted, true);
+    assert.equal(worker.isAlive, true);
+
+    // Calling abortAndWait while idle is a safe no-op
+    const idleAbort = await worker.abortAndWait(50);
+    assert.equal(idleAbort.forcedClose, false);
+    assert.equal(worker.isAlive, true);
+
+    // Handled prompt followed by signal abort must not kill the worker later
+    const handledController = new AbortController();
+    const handledRes = await worker.runPrompt("HANDLED_CMD /help", {
+      signal: handledController.signal,
+      timeoutMs: 2_000
+    });
+    handledController.abort();
+    assert.equal(handledRes.status, "completed");
+    assert.equal(handledRes.disposition, "handled");
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(worker.isAlive, true);
+
+    // Worker remains completely usable for subsequent turns
+    const followUp = await worker.runPrompt("still alive");
+    assert.equal(followUp.status, "completed");
+    assert.equal(JSON.parse(followUp.output).prompt, "still alive");
+  } finally {
+    await worker.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
