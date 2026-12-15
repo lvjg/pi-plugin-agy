@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "runtime": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"],
+      "timeoutSeconds": 900,
+      "tools": {
+        "pi_run": { "eager": false, "background": "always" },
+        "pi_status": { "eager": false, "background": "off" },
+        "pi_steer": { "eager": false, "background": "off" },
+        "pi_abort": { "eager": false, "background": "off" },
+        "pi_setup": { "eager": false, "background": "off" }
+      }
+    }
+  }
+}

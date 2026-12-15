@@ -1,0 +1,13 @@
+{
+  "name": "pi-plugin-agy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity plugin that dispatches local Pi coding agent sessions via headless RPC.",
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

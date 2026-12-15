@@ -1,0 +1,16 @@
+{
+  "pi-context-inject": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_pi-bridge_runtime_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/pre-tool-use-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

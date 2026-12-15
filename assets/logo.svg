@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Pi Bridge">
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#18181B" stroke="#3F3F46" stroke-width="4"/>
+  <path d="M36 44H92M50 44V86C50 90 48 93 44 95M76 44V82C76 88 80 92 86 92C89 92 91 91 93 89" fill="none" stroke="#38BDF8" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="90" cy="44" r="5" fill="#A78BFA"/>
+</svg>

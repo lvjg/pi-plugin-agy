@@ -1,0 +1,15 @@
+{
+  "name": "pi-bridge",
+  "displayName": "Pi Bridge",
+  "version": "0.1.0",
+  "description": "Dispatch local Pi coding agent workers via headless RPC for concurrent reviews, debugging, and resumable coding tasks.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use Pi in read-only mode to review uncommitted changes in this workspace",
+    "Dispatch a Pi worker to diagnose and fix this failing test",
+    "Check my local Pi setup and available models"
+  ],
+  "author": {
+    "name": "lvjg"
+  }
+}
