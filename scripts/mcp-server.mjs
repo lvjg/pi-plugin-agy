@@ -3,13 +3,13 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { isMainModule, safeErrorMessage } from "./lib/process.mjs";
+import { consumeLines, isMainModule, safeErrorMessage, trimToNull } from "./lib/process.mjs";
 import { PiJobManager } from "./lib/worker-pool.mjs";
 
 function readPackageVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.1.0";
+    return trimToNull(pkg.version) ?? "0.1.0";
   } catch {
     return "0.1.0";
   }
@@ -366,14 +366,7 @@ function startStdioServer() {
 
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
-    buffer += chunk;
-    let nl = buffer.indexOf("\n");
-    while (nl !== -1) {
-      const line = buffer.slice(0, nl);
-      buffer = buffer.slice(nl + 1);
-      dispatchLine(line);
-      nl = buffer.indexOf("\n");
-    }
+    buffer = consumeLines(buffer + chunk, dispatchLine);
   });
 
   process.stdin.on("end", shutdownOnEof);

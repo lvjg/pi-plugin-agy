@@ -34,3 +34,28 @@ export function safeErrorMessage(err) {
   }
   return String(err);
 }
+
+export function trimToNull(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * Consume complete '\n'-delimited lines from `buffer` using an index cursor
+ * (avoiding O(n^2) substring copying on multi-line chunks) and return the
+ * remaining incomplete tail.
+ */
+export function consumeLines(buffer, onLine) {
+  let start = 0;
+  let nl = buffer.indexOf("\n", start);
+  while (nl !== -1) {
+    const end = nl > start && buffer.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    onLine(buffer.slice(start, end));
+    start = nl + 1;
+    nl = buffer.indexOf("\n", start);
+  }
+  return start === 0 ? buffer : buffer.slice(start);
+}

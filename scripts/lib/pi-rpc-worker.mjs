@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 
-import { safeErrorMessage } from "./process.mjs";
+import { consumeLines, safeErrorMessage, trimToNull } from "./process.mjs";
 
 export const READ_ONLY_TOOLS = Object.freeze(["read", "grep", "find", "ls"]);
 export const WORKSPACE_WRITE_TOOLS = Object.freeze(["read", "bash", "edit", "write", "grep", "find", "ls"]);
@@ -15,13 +15,39 @@ const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_RECENT_EVENTS = 30;
 const MAX_WARNINGS = 20;
 
+function recoverableError(message) {
+  const err = new Error(message);
+  err.recoverable = true;
+  return err;
+}
+
+function validateThinkingLevel(raw, { recoverable = false } = {}) {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const thinking = String(raw).trim();
+  if (!thinking) {
+    return null;
+  }
+  if (!VALID_THINKING_LEVELS.has(thinking)) {
+    const message = `Invalid thinking level '${thinking}'. Expected one of: ${[...VALID_THINKING_LEVELS].join(", ")}.`;
+    throw recoverable ? recoverableError(message) : new Error(message);
+  }
+  return thinking;
+}
+
+function resolveOptionalPath(value) {
+  const trimmed = trimToNull(value);
+  return trimmed ? path.resolve(trimmed) : null;
+}
+
 export function normalizeWorkerConfig(raw = {}) {
   const mode = raw.mode ?? "read-only";
   if (!VALID_MODES.has(mode)) {
     throw new Error(`Invalid mode '${mode}'. Expected 'read-only' or 'workspace-write'.`);
   }
 
-  const cwd = typeof raw.cwd === "string" && raw.cwd.trim() ? path.resolve(raw.cwd.trim()) : "";
+  const cwd = resolveOptionalPath(raw.cwd);
   if (!cwd) {
     throw new Error("`cwd` must be a non-empty absolute directory path.");
   }
@@ -32,14 +58,14 @@ export function normalizeWorkerConfig(raw = {}) {
   const ephemeral = raw.ephemeral === true;
 
   if (mode === "read-only") {
-    if (allowMcp) {
-      throw new Error("`allowMcp` cannot be enabled in `read-only` mode; use `mode: \"workspace-write\"` instead.");
-    }
-    if (allowExtensions) {
-      throw new Error("`allowExtensions` cannot be enabled in `read-only` mode; use `mode: \"workspace-write\"` instead.");
-    }
-    if (approveProject) {
-      throw new Error("`approveProject` cannot be enabled in `read-only` mode; use `mode: \"workspace-write\"` instead.");
+    for (const [flag, enabled] of [
+      ["allowMcp", allowMcp],
+      ["allowExtensions", allowExtensions],
+      ["approveProject", approveProject]
+    ]) {
+      if (enabled) {
+        throw new Error(`\`${flag}\` cannot be enabled in \`read-only\` mode; use \`mode: "workspace-write"\` instead.`);
+      }
     }
   }
 
@@ -49,10 +75,11 @@ export function normalizeWorkerConfig(raw = {}) {
       throw new Error("`tools` must be a non-empty array of tool names when provided.");
     }
     tools = raw.tools.map((item) => {
-      if (typeof item !== "string" || !item.trim() || /\s/.test(item.trim())) {
+      const name = trimToNull(item);
+      if (!name || /\s/.test(name)) {
         throw new Error(`Invalid tool entry: ${JSON.stringify(item)}`);
       }
-      return item.trim();
+      return name;
     });
     if (mode === "read-only") {
       for (const toolName of tools) {
@@ -65,35 +92,6 @@ export function normalizeWorkerConfig(raw = {}) {
     }
   }
 
-  let thinking = null;
-  if (raw.thinking !== undefined && raw.thinking !== null && String(raw.thinking).trim() !== "") {
-    thinking = String(raw.thinking).trim();
-    if (!VALID_THINKING_LEVELS.has(thinking)) {
-      throw new Error(
-        `Invalid thinking level '${thinking}'. Expected one of: ${[...VALID_THINKING_LEVELS].join(", ")}.`
-      );
-    }
-  }
-
-  const model =
-    typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : null;
-  const systemPromptAppend =
-    typeof raw.systemPromptAppend === "string" && raw.systemPromptAppend.trim()
-      ? raw.systemPromptAppend
-      : null;
-  const sessionPath =
-    typeof raw.sessionPath === "string" && raw.sessionPath.trim()
-      ? path.resolve(raw.sessionPath.trim())
-      : null;
-  const sessionDir =
-    typeof raw.sessionDir === "string" && raw.sessionDir.trim()
-      ? path.resolve(raw.sessionDir.trim())
-      : null;
-  const agentDir =
-    typeof raw.agentDir === "string" && raw.agentDir.trim()
-      ? path.resolve(raw.agentDir.trim())
-      : null;
-
   return {
     cwd,
     mode,
@@ -102,12 +100,15 @@ export function normalizeWorkerConfig(raw = {}) {
     allowExtensions,
     approveProject,
     ephemeral,
-    model,
-    thinking,
-    systemPromptAppend,
-    sessionPath,
-    sessionDir,
-    agentDir
+    model: trimToNull(raw.model),
+    thinking: validateThinkingLevel(raw.thinking),
+    systemPromptAppend:
+      typeof raw.systemPromptAppend === "string" && raw.systemPromptAppend.trim()
+        ? raw.systemPromptAppend
+        : null,
+    sessionPath: resolveOptionalPath(raw.sessionPath),
+    sessionDir: resolveOptionalPath(raw.sessionDir),
+    agentDir: resolveOptionalPath(raw.agentDir)
   };
 }
 
@@ -142,8 +143,7 @@ export function buildPiRpcArgs(config) {
   }
 
   if (config.mode === "read-only") {
-    const allowed = config.tools ?? READ_ONLY_TOOLS;
-    args.push("--tools", allowed.join(","));
+    args.push("--tools", (config.tools ?? READ_ONLY_TOOLS).join(","));
     args.push("--no-mcp", "--no-extensions", "--no-approve");
   } else {
     if (config.tools) {
@@ -179,22 +179,21 @@ function summarizeToolArgs(toolName, args) {
   if (!args || typeof args !== "object") {
     return "";
   }
-  if (toolName === "bash" && typeof args.command === "string") {
-    return args.command.length > 120 ? `${args.command.slice(0, 117)}...` : args.command;
+  const value =
+    toolName === "bash" && typeof args.command === "string"
+      ? args.command
+      : args.path ?? args.file_path ?? args.pattern ?? args.query;
+  if (typeof value !== "string") {
+    return "";
   }
-  const target = args.path ?? args.file_path ?? args.pattern ?? args.query;
-  if (typeof target === "string") {
-    return target.length > 120 ? `${target.slice(0, 117)}...` : target;
-  }
-  return "";
+  return value.length > 120 ? `${value.slice(0, 117)}...` : value;
 }
 
 function extractTouchedPath(toolName, args) {
   if ((toolName !== "edit" && toolName !== "write") || !args || typeof args !== "object") {
     return null;
   }
-  const p = args.path ?? args.file_path;
-  return typeof p === "string" && p.trim() ? p.trim() : null;
+  return trimToNull(args.path ?? args.file_path);
 }
 
 function formatModelLabel(model) {
@@ -215,6 +214,7 @@ export class PiRpcWorker {
     this.startupTimeoutMs = options.startupTimeoutMs ?? 20_000;
     this.config = normalizeWorkerConfig(options.config ?? options);
     this.launchProfileKey = computeLaunchProfileKey(this.config);
+    this.onExit = typeof options.onExit === "function" ? options.onExit : null;
 
     this.child = null;
     this.stdoutBuffer = "";
@@ -269,14 +269,9 @@ export class PiRpcWorker {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      this.stdoutBuffer += chunk;
-      let nl = this.stdoutBuffer.indexOf("\n");
-      while (nl !== -1) {
-        const line = this.stdoutBuffer.slice(0, nl).replace(/\r$/, "");
-        this.stdoutBuffer = this.stdoutBuffer.slice(nl + 1);
+      this.stdoutBuffer = consumeLines(this.stdoutBuffer + chunk, (line) => {
         this.handleStdoutLine(line);
-        nl = this.stdoutBuffer.indexOf("\n");
-      }
+      });
     });
 
     child.stderr.setEncoding("utf8");
@@ -318,6 +313,8 @@ export class PiRpcWorker {
     }
     this.closed = true;
     this.exitInfo = info;
+    this.stdoutBuffer = "";
+    this.child = null;
 
     const exitReason = info.error
       ? `pi RPC process error: ${safeErrorMessage(info.error)}`
@@ -348,6 +345,14 @@ export class PiRpcWorker {
       resolve(info);
     }
     this.exitResolvers = [];
+
+    if (this.onExit) {
+      try {
+        this.onExit(info);
+      } catch {
+        // Ignore observer errors during teardown.
+      }
+    }
   }
 
   waitForExit(timeoutMs = 3000) {
@@ -411,9 +416,17 @@ export class PiRpcWorker {
   }
 
   handleStdoutLine(line) {
-    if (!line.trim()) {
+    if (!line || !line.trim()) {
       return;
     }
+    // Fast-skip high-frequency streaming deltas without allocating parsed JSON objects.
+    if (
+      line.startsWith('{"type":"message_update",') ||
+      line.startsWith('{"type":"tool_execution_update",')
+    ) {
+      return;
+    }
+
     let msg;
     try {
       msg = JSON.parse(line);
@@ -449,8 +462,9 @@ export class PiRpcWorker {
     }
 
     if (msg.type === "extension_error") {
-      const warning = `Extension error (${msg.extensionPath || "unknown"}:${msg.event || "unknown"}): ${msg.error || "unknown error"}`;
-      this.recordTurnWarning(warning);
+      this.recordTurnWarning(
+        `Extension error (${msg.extensionPath || "unknown"}:${msg.event || "unknown"}): ${msg.error || "unknown error"}`
+      );
       return;
     }
 
@@ -470,7 +484,7 @@ export class PiRpcWorker {
           // Worker is already closing.
         }
       }
-      const title = typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : "(untitled)";
+      const title = trimToNull(msg.title) ?? "(untitled)";
       this.recordTurnWarning(`Auto-cancelled blocking extension UI request (${msg.method}): ${title}`);
       return;
     }
@@ -502,14 +516,13 @@ export class PiRpcWorker {
     if (this.activeTurn.recentEvents.length > MAX_RECENT_EVENTS) {
       this.activeTurn.recentEvents.shift();
     }
-    this.activeTurn.onUpdate?.(this.getActiveTurnSnapshot());
+    this.activeTurn.onUpdate?.();
   }
 
   handleSessionEvent(event) {
     if (!this.activeTurn) {
       return;
     }
-    const now = new Date().toISOString();
     switch (event.type) {
       case "tool_execution_start": {
         const toolName = String(event.toolName ?? "unknown");
@@ -522,12 +535,11 @@ export class PiRpcWorker {
           this.activeTurn.touchedFiles.add(touched);
         }
 
-        const detail = summarizeToolArgs(toolName, event.args);
         this.pushTurnEvent({
-          at: now,
+          at: new Date().toISOString(),
           type: "tool_start",
           tool: toolName,
-          detail
+          detail: summarizeToolArgs(toolName, event.args)
         });
         return;
       }
@@ -539,7 +551,7 @@ export class PiRpcWorker {
           this.activeTurn.toolCounts.set(toolName, entry);
         }
         this.pushTurnEvent({
-          at: now,
+          at: new Date().toISOString(),
           type: "tool_end",
           tool: toolName,
           isError: Boolean(event.isError),
@@ -549,13 +561,17 @@ export class PiRpcWorker {
       }
       case "message_end": {
         if (event.message && event.message.role === "assistant") {
-          this.activeTurn.lastAssistantMessage = event.message;
+          // Retain only stop metadata rather than the full message content/thinking payload.
+          this.activeTurn.lastAssistantStop = {
+            stopReason: event.message.stopReason ?? null,
+            errorMessage: event.message.errorMessage ?? null
+          };
         }
         return;
       }
       case "auto_retry_start": {
         this.pushTurnEvent({
-          at: now,
+          at: new Date().toISOString(),
           type: "auto_retry",
           attempt: event.attempt,
           maxAttempts: event.maxAttempts,
@@ -571,7 +587,7 @@ export class PiRpcWorker {
       }
       case "compaction_start": {
         this.pushTurnEvent({
-          at: now,
+          at: new Date().toISOString(),
           type: "compaction_start",
           reason: event.reason
         });
@@ -579,7 +595,7 @@ export class PiRpcWorker {
       }
       case "compaction_end": {
         this.pushTurnEvent({
-          at: now,
+          at: new Date().toISOString(),
           type: "compaction_end",
           aborted: Boolean(event.aborted),
           error: event.errorMessage
@@ -619,9 +635,8 @@ export class PiRpcWorker {
   }
 
   async applyRuntimeOverrides({ model, thinking } = {}) {
-    let targetModel = typeof model === "string" && model.trim() ? model.trim() : null;
-    let targetThinking =
-      typeof thinking === "string" && thinking.trim() ? thinking.trim() : null;
+    let targetModel = trimToNull(model);
+    let targetThinking = trimToNull(thinking);
 
     if (targetModel && targetModel.includes(":")) {
       const lastColon = targetModel.lastIndexOf(":");
@@ -634,13 +649,7 @@ export class PiRpcWorker {
       }
     }
 
-    if (targetThinking && !VALID_THINKING_LEVELS.has(targetThinking)) {
-      const err = new Error(
-        `Invalid thinking level '${targetThinking}'. Expected one of: ${[...VALID_THINKING_LEVELS].join(", ")}.`
-      );
-      err.recoverable = true;
-      throw err;
-    }
+    targetThinking = validateThinkingLevel(targetThinking, { recoverable: true });
 
     if (targetModel) {
       const currentFull = formatModelLabel(this.state?.model);
@@ -666,20 +675,16 @@ export class PiRpcWorker {
           if (exactMatches.length === 1) {
             matched = exactMatches[0];
           } else if (exactMatches.length > 1) {
-            const err = new Error(
+            throw recoverableError(
               `Ambiguous model '${targetModel}' across providers: ${exactMatches
                 .map((m) => `${m.provider}/${m.id}`)
                 .join(", ")}. Specify '<provider>/<model>'.`
             );
-            err.recoverable = true;
-            throw err;
           }
         }
 
         if (!matched) {
-          const err = new Error(`Model '${targetModel}' is not available in this pi session.`);
-          err.recoverable = true;
-          throw err;
+          throw recoverableError(`Model '${targetModel}' is not available in this pi session.`);
         }
         await this.request(
           { type: "set_model", provider: matched.provider, modelId: matched.id },
@@ -746,7 +751,7 @@ export class PiRpcWorker {
       toolCounts: new Map(),
       touchedFiles: new Set(),
       warnings: [],
-      lastAssistantMessage: null,
+      lastAssistantStop: null,
       onUpdate: options.onUpdate
     };
     this.activeTurn = turn;
@@ -814,7 +819,7 @@ export class PiRpcWorker {
       }
 
       const snapshot = this.getActiveTurnSnapshot();
-      const lastMsg = turn.lastAssistantMessage;
+      const lastStop = turn.lastAssistantStop;
       const abortedBy = turn.abortedBy;
       const durationMs = Date.now() - startedAtMs;
 
@@ -829,12 +834,12 @@ export class PiRpcWorker {
         status = "aborted";
         aborted = true;
         error = `Turn timed out after ${Math.round(timeoutMs / 1000)}s and was aborted.`;
-      } else if (settledResult.aborted || abortedBy !== null || lastMsg?.stopReason === "aborted") {
+      } else if (settledResult.aborted || abortedBy !== null || lastStop?.stopReason === "aborted") {
         status = "aborted";
         aborted = true;
-      } else if (lastMsg?.stopReason === "error") {
+      } else if (lastStop?.stopReason === "error") {
         status = "failed";
-        error = lastMsg.errorMessage || "Model returned an error stopReason.";
+        error = lastStop.errorMessage || "Model returned an error stopReason.";
       }
 
       return {
@@ -965,8 +970,7 @@ export class PiRpcWorker {
       // Ignore stdin close errors.
     }
 
-    const exitedGracefully = await this.waitForExit(forceAfterMs);
-    if (exitedGracefully !== null || this.closed) {
+    if ((await this.waitForExit(forceAfterMs)) !== null || this.closed) {
       return;
     }
 
@@ -976,8 +980,7 @@ export class PiRpcWorker {
       // Process may already have exited.
     }
 
-    const exitedAfterTerm = await this.waitForExit(1_500);
-    if (exitedAfterTerm !== null || this.closed) {
+    if ((await this.waitForExit(1_500)) !== null || this.closed) {
       return;
     }
 

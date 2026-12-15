@@ -1,7 +1,7 @@
 {
   "name": "pi-bridge",
   "displayName": "Pi Bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Dispatch local Pi coding agent workers via headless RPC for concurrent reviews, debugging, and resumable coding tasks.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

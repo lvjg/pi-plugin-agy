@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { isProcessAlive } from "../scripts/lib/process.mjs";
+import { PiStateStore } from "../scripts/lib/state-store.mjs";
 import { PiJobManager } from "../scripts/lib/worker-pool.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/fake-pi-rpc.mjs", import.meta.url));
@@ -313,8 +314,61 @@ test("PiJobManager recovers warm worker on override failure and enforces session
     });
     assert.equal(afterRes.status, "completed");
     assert.equal(afterRes.reusedWarm, true);
+
+    // 6. Externally killed warm worker is auto-evicted from warmWorkers and cold-resumes cleanly
+    const warmPid = JSON.parse(afterRes.output).pid;
+    assert.equal(manager.getStatus({ conversationId: "conv-reg" }).warmWorkerCount, 1);
+    process.kill(warmPid, "SIGKILL");
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(manager.getStatus({ conversationId: "conv-reg" }).warmWorkerCount, 0);
+
+    const recovered = await manager.runTask({
+      prompt: "after external kill",
+      cwd: tmpDir,
+      mode: "workspace-write",
+      sessionId: t1.sessionId,
+      conversationId: "conv-reg"
+    });
+    assert.equal(recovered.status, "completed");
+    assert.equal(recovered.coldResumed, true);
+
+    // 7. Failed turn does not stay parked in warmWorkers (reclaims RAM immediately)
+    const failedTurn = await manager.runTask({
+      prompt: "MODEL_ERROR",
+      cwd: tmpDir,
+      mode: "read-only",
+      conversationId: "conv-reg"
+    });
+    assert.equal(failedTurn.status, "failed");
+    assert.equal(manager.getStatus({ jobId: failedTurn.jobId }).warmWorkerCached, false);
   } finally {
     await manager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PiStateStore caches reads via stat and bounds oversized persisted output", () => {
+  const tmpDir = makeTempDir("pi-state-store-");
+  try {
+    const store = new PiStateStore({ stateDir: tmpDir });
+    const hugeOutput = "x".repeat(70 * 1024);
+    store.upsertJob({
+      jobId: "pi-big",
+      sessionId: "sess-big",
+      status: "completed",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:01.000Z",
+      output: hugeOutput
+    });
+
+    const stored = store.getJob("pi-big");
+    assert.equal(stored.outputTruncated, true);
+    assert.ok(stored.output.length < hugeOutput.length);
+
+    // Compact JSON (no multi-line pretty indentation)
+    const raw = fs.readFileSync(store.stateFile, "utf8");
+    assert.equal(raw.trim().includes("\n"), false);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

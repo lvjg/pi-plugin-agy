@@ -6,6 +6,7 @@ import process from "node:process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { consumeLines } from "../scripts/lib/process.mjs";
 import {
   PiRpcWorker,
   buildPiRpcArgs,
@@ -231,4 +232,15 @@ test("PiRpcWorker pre-aborted signal and handled disposition do not leave dangli
     await worker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("consumeLines handles multi-line chunks, CRLF, and incomplete tails cleanly", () => {
+  const lines = [];
+  let tail = consumeLines("a\r\nb\nc", (l) => lines.push(l));
+  assert.deepEqual(lines, ["a", "b"]);
+  assert.equal(tail, "c");
+
+  tail = consumeLines(tail + "d\n\ne\n", (l) => lines.push(l));
+  assert.deepEqual(lines, ["a", "b", "cd", "", "e"]);
+  assert.equal(tail, "");
 });

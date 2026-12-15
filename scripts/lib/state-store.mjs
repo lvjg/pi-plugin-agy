@@ -4,17 +4,18 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { isProcessAlive } from "./process.mjs";
+import { isProcessAlive, trimToNull } from "./process.mjs";
 
 const STATE_VERSION = 1;
-const MAX_JOBS = 100;
+const MAX_JOBS = 50;
+const MAX_PERSISTED_OUTPUT_CHARS = 64 * 1024;
 
 function defaultStateDir() {
-  const explicit = process.env.PI_BRIDGE_STATE_DIR?.trim();
+  const explicit = trimToNull(process.env.PI_BRIDGE_STATE_DIR);
   if (explicit) {
     return path.resolve(explicit);
   }
-  const pluginData = process.env.ANTIGRAVITY_PLUGIN_DATA?.trim();
+  const pluginData = trimToNull(process.env.ANTIGRAVITY_PLUGIN_DATA);
   if (pluginData) {
     return path.join(path.resolve(pluginData), "pi-bridge");
   }
@@ -24,22 +25,42 @@ function defaultStateDir() {
   return path.join(os.tmpdir(), `pi-bridge-agy-${safeUser}`);
 }
 
+function sanitizePersistedJob(jobRecord) {
+  const copy = { ...jobRecord };
+  if (typeof copy.output === "string" && copy.output.length > MAX_PERSISTED_OUTPUT_CHARS) {
+    copy.output = `${copy.output.slice(0, MAX_PERSISTED_OUTPUT_CHARS)}\n...[truncated in persisted state]`;
+    copy.outputTruncated = true;
+  }
+  return copy;
+}
+
 export class PiStateStore {
   constructor(options = {}) {
     this.stateDir = options.stateDir ? path.resolve(options.stateDir) : defaultStateDir();
     this.stateFile = path.join(this.stateDir, "state.json");
     this.maxJobs = options.maxJobs ?? MAX_JOBS;
+    this.cache = null; // { ino, mtimeMs, size, state }
   }
 
   readState() {
     try {
-      const raw = fs.readFileSync(this.stateFile, "utf8");
-      const parsed = JSON.parse(raw);
+      const stat = fs.statSync(this.stateFile);
+      if (
+        this.cache &&
+        this.cache.ino === stat.ino &&
+        this.cache.mtimeMs === stat.mtimeMs &&
+        this.cache.size === stat.size
+      ) {
+        return this.cache.state;
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf8"));
       if (parsed && typeof parsed === "object" && Array.isArray(parsed.jobs)) {
-        return { version: STATE_VERSION, jobs: parsed.jobs };
+        const state = { version: STATE_VERSION, jobs: parsed.jobs };
+        this.cache = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, state };
+        return state;
       }
     } catch {
-      // Missing or corrupt state resets cleanly to empty state.
+      this.cache = null;
     }
     return { version: STATE_VERSION, jobs: [] };
   }
@@ -55,34 +76,48 @@ export class PiStateStore {
       this.stateDir,
       `.state.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
     );
-    fs.writeFileSync(tmpFile, `${JSON.stringify(trimmed, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmpFile, this.stateFile);
+    try {
+      fs.writeFileSync(tmpFile, `${JSON.stringify(trimmed)}\n`, { mode: 0o600 });
+      fs.renameSync(tmpFile, this.stateFile);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+      throw err;
+    }
+    try {
+      const stat = fs.statSync(this.stateFile);
+      this.cache = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, state: trimmed };
+    } catch {
+      this.cache = null;
+    }
   }
 
   upsertJob(jobRecord) {
     const state = this.readState();
     const filtered = state.jobs.filter((job) => job.jobId !== jobRecord.jobId);
-    filtered.unshift({ ...jobRecord });
-    filtered.sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+    filtered.unshift(sanitizePersistedJob(jobRecord));
+    filtered.sort((a, b) =>
+      String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? ""))
+    );
     this.writeState({ jobs: filtered });
     return jobRecord;
   }
 
   getJob(jobId) {
-    const state = this.readState();
-    return state.jobs.find((job) => job.jobId === jobId) ?? null;
+    return this.readState().jobs.find((job) => job.jobId === jobId) ?? null;
   }
 
   findJobBySessionId(sessionId) {
-    const state = this.readState();
-    return state.jobs.find((job) => job.sessionId === sessionId) ?? null;
+    return this.readState().jobs.find((job) => job.sessionId === sessionId) ?? null;
   }
 
   listJobs(filters = {}) {
     const { conversationId, cwd, includeCompleted = true } = filters;
     const normalizedCwd = cwd ? path.resolve(cwd) : null;
-    const state = this.readState();
-    return state.jobs.filter((job) => {
+    return this.readState().jobs.filter((job) => {
       if (conversationId && job.conversationId !== conversationId) {
         return false;
       }
@@ -96,7 +131,7 @@ export class PiStateStore {
     });
   }
 
-  reconcileStaleJobs(activeJobIds = new Set(), currentPid = process.pid) {
+  reconcileStaleJobs(activeJobs = new Set(), currentPid = process.pid) {
     const state = this.readState();
     let changed = false;
     const now = new Date().toISOString();
@@ -104,12 +139,10 @@ export class PiStateStore {
       if (job.status !== "starting" && job.status !== "running") {
         return job;
       }
-      const isActiveHere = job.ownerPid === currentPid && activeJobIds.has(job.jobId);
-      if (isActiveHere) {
+      if (job.ownerPid === currentPid && activeJobs.has(job.jobId)) {
         return job;
       }
-      const ownerAlive = job.ownerPid && job.ownerPid !== currentPid && isProcessAlive(job.ownerPid);
-      if (ownerAlive) {
+      if (job.ownerPid && job.ownerPid !== currentPid && isProcessAlive(job.ownerPid)) {
         return job;
       }
       changed = true;

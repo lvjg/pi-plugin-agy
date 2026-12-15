@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 
+import fs from "node:fs";
 import process from "node:process";
 
-import { readHookInput, writeHookOutput } from "./lib/hooks.mjs";
-import { isMainModule, safeErrorMessage } from "./lib/process.mjs";
+import { isMainModule, safeErrorMessage, trimToNull } from "./lib/process.mjs";
 
 const SERVER_NAME = "pi-bridge_runtime";
 const EAGER_PREFIX = `mcp_${SERVER_NAME}_`;
-
-const OWNERSHIP_TOOLS = new Set(["pi_run"]);
 
 function resolvePiToolCall(toolCall) {
   const name = String(toolCall?.name ?? "");
@@ -18,11 +16,7 @@ function resolvePiToolCall(toolCall) {
       : {};
 
   if (name.startsWith(EAGER_PREFIX)) {
-    return {
-      toolName: name.slice(EAGER_PREFIX.length),
-      toolArgs: args,
-      isLazy: false
-    };
+    return { toolName: name.slice(EAGER_PREFIX.length), toolArgs: args, isLazy: false };
   }
 
   if (name === "call_mcp_tool" && args.ServerName === SERVER_NAME && typeof args.ToolName === "string") {
@@ -30,11 +24,7 @@ function resolvePiToolCall(toolCall) {
       args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
         ? args.Arguments
         : {};
-    return {
-      toolName: args.ToolName,
-      toolArgs: inner,
-      isLazy: true
-    };
+    return { toolName: args.ToolName, toolArgs: inner, isLazy: true };
   }
 
   return null;
@@ -47,47 +37,35 @@ export function computePreToolUseDecision(input = {}) {
   }
 
   const { toolName, toolArgs, isLazy } = resolved;
-  const conversationId = String(input.conversationId ?? "").trim();
+  const conversationId = trimToNull(input.conversationId);
   if (!conversationId) {
     return null;
   }
 
-  const patch = {};
-
-  if (OWNERSHIP_TOOLS.has(toolName)) {
-    if (toolArgs.conversationId !== conversationId) {
-      patch.conversationId = conversationId;
-    }
+  let shouldInject = false;
+  if (toolName === "pi_run") {
+    shouldInject = toolArgs.conversationId !== conversationId;
   } else if (toolName === "pi_status") {
-    const hasExplicitJob = typeof toolArgs.jobId === "string" && toolArgs.jobId.trim().length > 0;
-    const hasExplicitConv =
-      typeof toolArgs.conversationId === "string" && toolArgs.conversationId.trim().length > 0;
-    if (!hasExplicitJob && !hasExplicitConv) {
-      patch.conversationId = conversationId;
-    }
+    shouldInject = !trimToNull(toolArgs.jobId) && !trimToNull(toolArgs.conversationId);
   }
 
-  if (Object.keys(patch).length === 0) {
+  if (!shouldInject) {
     return null;
   }
 
   return {
     decision: "allow",
-    overwrite: isLazy ? { Arguments: { ...toolArgs, ...patch } } : patch
+    overwrite: isLazy ? { Arguments: { ...toolArgs, conversationId } } : { conversationId }
   };
-}
-
-function main() {
-  const input = readHookInput();
-  const decision = computePreToolUseDecision(input);
-  if (decision) {
-    writeHookOutput(decision);
-  }
 }
 
 if (isMainModule(import.meta.url)) {
   try {
-    main();
+    const raw = fs.readFileSync(0, "utf8").trim();
+    const decision = computePreToolUseDecision(raw ? JSON.parse(raw) : {});
+    if (decision) {
+      process.stdout.write(`${JSON.stringify(decision)}\n`);
+    }
   } catch (err) {
     process.stderr.write(`[pi-bridge] PreToolUse hook error: ${safeErrorMessage(err)}\n`);
   }

@@ -4,26 +4,28 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { safeErrorMessage } from "./process.mjs";
+import { safeErrorMessage, trimToNull } from "./process.mjs";
 
 export function resolvePiBin(explicitBin) {
-  if (typeof explicitBin === "string" && explicitBin.trim()) {
-    return { command: explicitBin.trim(), source: "option" };
+  const fromOption = trimToNull(explicitBin);
+  if (fromOption) {
+    return { command: fromOption, source: "option" };
   }
-  const envBin = process.env.PI_BIN?.trim();
-  if (envBin) {
-    return { command: envBin, source: "PI_BIN" };
+  const fromEnv = trimToNull(process.env.PI_BIN);
+  if (fromEnv) {
+    return { command: fromEnv, source: "PI_BIN" };
   }
   return { command: "pi", source: "PATH" };
 }
 
 export function resolvePiAgentDir(explicitAgentDir) {
-  if (typeof explicitAgentDir === "string" && explicitAgentDir.trim()) {
-    return path.resolve(explicitAgentDir.trim());
+  const fromOption = trimToNull(explicitAgentDir);
+  if (fromOption) {
+    return path.resolve(fromOption);
   }
-  const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (envDir) {
-    return path.resolve(envDir);
+  const fromEnv = trimToNull(process.env.PI_CODING_AGENT_DIR);
+  if (fromEnv) {
+    return path.resolve(fromEnv);
   }
   return path.join(os.homedir(), ".pi", "agent");
 }
@@ -65,8 +67,7 @@ function execFileAsync(command, args, options = {}) {
 export function readPiDefaults(agentDir = resolvePiAgentDir()) {
   const settingsPath = path.join(agentDir, "settings.json");
   try {
-    const raw = fs.readFileSync(settingsPath, "utf8");
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
     return {
       settingsPath,
       defaultProvider: typeof parsed.defaultProvider === "string" ? parsed.defaultProvider : null,
@@ -84,13 +85,10 @@ export function readPiDefaults(agentDir = resolvePiAgentDir()) {
 }
 
 export function parseListModelsOutput(stdout) {
-  const lines = String(stdout ?? "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
   const models = [];
-  for (const line of lines) {
-    if (/^provider\s+model\b/i.test(line)) {
+  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^provider\s+model\b/i.test(line)) {
       continue;
     }
     const cols = line.split(/\s+/);
@@ -128,52 +126,42 @@ export async function inspectPiSetup(options = {}) {
   }
 
   let availableModels = [];
+  let defaultProviderAuth = null;
+
   if (versionResult.ok) {
-    const modelsArgs = [...prefix, "--list-models"];
-    if (options.agentDir) {
-      modelsArgs.splice(prefix.length, 0, "--agent-dir", agentDir);
-    }
-    const modelsResult = await execFileAsync(resolvedBin.command, modelsArgs, {
-      timeoutMs: 15_000,
-      env: options.env
-    });
+    const agentFlag = options.agentDir ? ["--agent-dir", agentDir] : [];
+    const modelsPromise = execFileAsync(
+      resolvedBin.command,
+      [...prefix, ...agentFlag, "--list-models"],
+      { timeoutMs: 15_000, env: options.env }
+    );
+    const authPromise = defaults.defaultProvider
+      ? execFileAsync(
+          resolvedBin.command,
+          [...prefix, ...agentFlag, "auth", "check", "--provider", defaults.defaultProvider, "--no-refresh", "--json"],
+          { timeoutMs: 10_000, env: options.env }
+        )
+      : Promise.resolve(null);
+
+    const [modelsResult, authResult] = await Promise.all([modelsPromise, authPromise]);
+
     if (modelsResult.ok) {
       availableModels = parseListModelsOutput(modelsResult.stdout);
     } else {
       errors.push(`Failed to list models: ${modelsResult.stderr.trim() || modelsResult.error}`);
     }
-  }
 
-  let defaultProviderAuth = null;
-  if (versionResult.ok && defaults.defaultProvider) {
-    const authArgs = [
-      ...prefix,
-      "auth",
-      "check",
-      "--provider",
-      defaults.defaultProvider,
-      "--no-refresh",
-      "--json"
-    ];
-    if (options.agentDir) {
-      authArgs.splice(prefix.length, 0, "--agent-dir", agentDir);
-    }
-    const authResult = await execFileAsync(resolvedBin.command, authArgs, {
-      timeoutMs: 10_000,
-      env: options.env
-    });
-    const combined = authResult.stdout.trim();
-    try {
-      const parsed = JSON.parse(combined);
-      defaultProviderAuth = {
-        provider: defaults.defaultProvider,
-        status: parsed.status ?? (authResult.ok ? "ready" : "not_ready")
-      };
-    } catch {
-      defaultProviderAuth = {
-        provider: defaults.defaultProvider,
-        status: authResult.ok ? "ready" : "not_ready"
-      };
+    if (authResult) {
+      let status = authResult.ok ? "ready" : "not_ready";
+      try {
+        const parsed = JSON.parse(authResult.stdout.trim());
+        if (typeof parsed?.status === "string" && parsed.status) {
+          status = parsed.status;
+        }
+      } catch {
+        // Non-JSON fallback uses exit status.
+      }
+      defaultProviderAuth = { provider: defaults.defaultProvider, status };
     }
   }
 

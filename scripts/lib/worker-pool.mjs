@@ -9,12 +9,15 @@ import {
   computeLaunchProfileKey,
   normalizeWorkerConfig
 } from "./pi-rpc-worker.mjs";
+import { trimToNull } from "./process.mjs";
 import { PiStateStore } from "./state-store.mjs";
 
-const DEFAULT_IDLE_TTL_MS = 5 * 60 * 1000;
-const DEFAULT_MAX_WARM_WORKERS = 4;
+// One idle `pi --mode rpc` worker consumes ~103 MB RSS on macOS; cap warm pool to bound idle RAM.
+const DEFAULT_IDLE_TTL_MS = 3 * 60 * 1000;
+const DEFAULT_MAX_WARM_WORKERS = 2;
 const DEFAULT_TIMEOUT_SECONDS = 600;
 const MAX_TIMEOUT_SECONDS = 900;
+const PROGRESS_PERSIST_INTERVAL_MS = 2_000;
 
 function generateJobId() {
   return `pi-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -33,10 +36,11 @@ function assertExistingDirectory(cwd) {
 }
 
 function canonicalFileKey(filePath) {
-  if (!filePath || typeof filePath !== "string") {
+  const trimmed = trimToNull(filePath);
+  if (!trimmed) {
     return null;
   }
-  const resolved = path.resolve(filePath);
+  const resolved = path.resolve(trimmed);
   try {
     return fs.realpathSync(resolved);
   } catch {
@@ -61,11 +65,7 @@ export class PiJobManager {
     this.activeJobs = new Map(); // jobId -> { record, worker }
     this.busySessions = new Set(); // sessionId currently acquiring or running
     this.busySessionFiles = new Set(); // canonical sessionFile currently acquiring or running
-    this.warmWorkers = new Map(); // sessionId -> { worker, sessionFile, lastUsedAt, timer }
-  }
-
-  getActiveJobIds() {
-    return new Set(this.activeJobs.keys());
+    this.warmWorkers = new Map(); // sessionId -> { worker, sessionFile, timer }
   }
 
   findActiveJobBySession(sessionId) {
@@ -82,8 +82,7 @@ export class PiJobManager {
       return null;
     }
     for (const entry of this.activeJobs.values()) {
-      const entryKey = canonicalFileKey(entry.record.sessionFile);
-      if (entryKey && entryKey === fileKey) {
+      if (canonicalFileKey(entry.record.sessionFile) === fileKey) {
         return entry;
       }
     }
@@ -95,8 +94,7 @@ export class PiJobManager {
       return null;
     }
     for (const [sessionId, entry] of this.warmWorkers.entries()) {
-      const entryKey = canonicalFileKey(entry.sessionFile ?? entry.worker?.sessionFile);
-      if (entryKey && entryKey === fileKey) {
+      if (canonicalFileKey(entry.sessionFile ?? entry.worker?.sessionFile) === fileKey) {
         return sessionId;
       }
     }
@@ -123,6 +121,7 @@ export class PiJobManager {
     if (entry.timer) {
       clearTimeout(entry.timer);
     }
+    entry.worker.onExit = null;
     return entry;
   }
 
@@ -154,45 +153,44 @@ export class PiJobManager {
     }, this.idleTtlMs);
     timer.unref?.();
 
+    // Auto-evict warm entry and clear TTL timer immediately if the idle child exits unexpectedly.
+    worker.onExit = () => {
+      const current = this.warmWorkers.get(sessionId);
+      if (current && current.worker === worker) {
+        this.detachWarmWorker(sessionId);
+      }
+    };
+
     this.warmWorkers.set(sessionId, {
       worker,
       sessionFile: worker.sessionFile,
-      lastUsedAt: Date.now(),
       timer
     });
   }
 
   resolvePersistedSessionFile(sessionId) {
     const previous = this.stateStore.findJobBySessionId(sessionId);
-    if (!previous?.sessionFile) {
-      return null;
-    }
-    if (!fs.existsSync(previous.sessionFile)) {
+    if (!previous?.sessionFile || !fs.existsSync(previous.sessionFile)) {
       return null;
     }
     return previous.sessionFile;
   }
 
+  spawnWorker(config) {
+    return new PiRpcWorker({
+      piBin: this.piBin,
+      piBinArgsPrefix: this.piBinArgsPrefix,
+      env: this.env,
+      startupTimeoutMs: this.startupTimeoutMs,
+      config
+    });
+  }
+
   async acquireWorker(config, requestedSessionId, requestedSessionFile) {
     if (!requestedSessionId && !requestedSessionFile) {
-      const worker = new PiRpcWorker({
-        piBin: this.piBin,
-        piBinArgsPrefix: this.piBinArgsPrefix,
-        env: this.env,
-        startupTimeoutMs: this.startupTimeoutMs,
-        config
-      });
+      const worker = this.spawnWorker(config);
       await worker.start();
       return { worker, reusedWarm: false, coldResumed: false };
-    }
-
-    if (requestedSessionId) {
-      const active = this.findActiveJobBySession(requestedSessionId);
-      if (active) {
-        throw new Error(
-          `Session '${requestedSessionId}' is currently running in job '${active.record.jobId}'. Use pi_steer or pi_abort instead.`
-        );
-      }
     }
 
     const desiredProfileKey = computeLaunchProfileKey({ ...config, sessionPath: null });
@@ -244,29 +242,22 @@ export class PiJobManager {
       );
     }
 
-    const resumeConfig = normalizeWorkerConfig({
+    const worker = this.spawnWorker({
       ...config,
       ephemeral: false,
       sessionPath: resumePath
-    });
-    const worker = new PiRpcWorker({
-      piBin: this.piBin,
-      piBinArgsPrefix: this.piBinArgsPrefix,
-      env: this.env,
-      startupTimeoutMs: this.startupTimeoutMs,
-      config: resumeConfig
     });
     await worker.start();
     return { worker, reusedWarm: false, coldResumed: true };
   }
 
   async runTask(args = {}, runtimeOptions = {}) {
-    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    const prompt = trimToNull(args.prompt);
     if (!prompt) {
       throw new Error("`prompt` must be a non-empty string.");
     }
 
-    const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    const rawCwd = trimToNull(args.cwd);
     if (!rawCwd || !path.isAbsolute(rawCwd)) {
       throw new Error("`cwd` must be an absolute directory path.");
     }
@@ -300,14 +291,9 @@ export class PiJobManager {
       agentDir: this.agentDir
     });
 
-    const requestedSessionId =
-      typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : null;
-    const requestedSessionFile =
-      typeof args.sessionFile === "string" && args.sessionFile.trim() ? args.sessionFile.trim() : null;
-    const conversationId =
-      typeof args.conversationId === "string" && args.conversationId.trim()
-        ? args.conversationId.trim()
-        : null;
+    const requestedSessionId = trimToNull(args.sessionId);
+    const requestedSessionFile = trimToNull(args.sessionFile);
+    const conversationId = trimToNull(args.conversationId);
 
     const preWarnings = [];
     if (config.mode === "workspace-write") {
@@ -360,8 +346,6 @@ export class PiJobManager {
     const jobId = generateJobId();
     const createdAt = new Date().toISOString();
     let worker = null;
-    let reusedWarm = false;
-    let coldResumed = false;
 
     try {
       if (requestedSessionId) {
@@ -381,10 +365,12 @@ export class PiJobManager {
         }
       }
 
-      const acquired = await this.acquireWorker(config, requestedSessionId, requestedSessionFile);
-      worker = acquired.worker;
-      reusedWarm = acquired.reusedWarm;
-      coldResumed = acquired.coldResumed;
+      const { worker: acquiredWorker, reusedWarm, coldResumed } = await this.acquireWorker(
+        config,
+        requestedSessionId,
+        requestedSessionFile
+      );
+      worker = acquiredWorker;
 
       // Secondary lock verification after worker reports authoritative sessionId and sessionFile.
       if (worker.sessionId) {
@@ -431,17 +417,22 @@ export class PiJobManager {
       const result = await worker.runPrompt(prompt, {
         timeoutMs,
         signal: runtimeOptions.signal,
-        onUpdate: (snapshot) => {
+        onUpdate: () => {
+          const nowMs = Date.now();
+          if (nowMs - lastPersistMs < PROGRESS_PERSIST_INTERVAL_MS) {
+            return;
+          }
+          lastPersistMs = nowMs;
+          const snapshot = worker.getActiveTurnSnapshot();
+          if (!snapshot) {
+            return;
+          }
           record.recentEvents = snapshot.recentEvents;
           record.toolSummary = snapshot.toolSummary;
           record.touchedFiles = snapshot.touchedFiles;
           record.warnings = [...preWarnings, ...snapshot.warnings];
           record.updatedAt = new Date().toISOString();
-          const nowMs = Date.now();
-          if (nowMs - lastPersistMs >= 1000) {
-            lastPersistMs = nowMs;
-            this.stateStore.upsertJob(record);
-          }
+          this.stateStore.upsertJob(record);
         }
       });
 
@@ -470,7 +461,8 @@ export class PiJobManager {
       this.activeJobs.delete(jobId);
       this.stateStore.upsertJob(record);
 
-      if (worker.isAlive && !config.ephemeral) {
+      // Only keep healthy completed non-ephemeral workers warm; reclaim aborted/failed workers immediately.
+      if (result.status === "completed" && worker.isAlive && !config.ephemeral) {
         this.parkWarmWorker(worker);
       } else {
         await worker.close().catch(() => {});
@@ -514,9 +506,9 @@ export class PiJobManager {
   }
 
   getStatus(args = {}) {
-    this.stateStore.reconcileStaleJobs(this.getActiveJobIds(), process.pid);
+    this.stateStore.reconcileStaleJobs(this.activeJobs, process.pid);
 
-    const jobId = typeof args.jobId === "string" && args.jobId.trim() ? args.jobId.trim() : null;
+    const jobId = trimToNull(args.jobId);
     if (jobId) {
       const live = this.activeJobs.get(jobId);
       if (live) {
@@ -542,11 +534,9 @@ export class PiJobManager {
       };
     }
 
-    const conversationId =
-      typeof args.conversationId === "string" && args.conversationId.trim()
-        ? args.conversationId.trim()
-        : null;
-    const cwd = typeof args.cwd === "string" && args.cwd.trim() ? path.resolve(args.cwd.trim()) : null;
+    const conversationId = trimToNull(args.conversationId);
+    const rawCwd = trimToNull(args.cwd);
+    const cwd = rawCwd ? path.resolve(rawCwd) : null;
     const includeCompleted = args.includeCompleted !== false;
 
     const storedJobs = this.stateStore.listJobs({ conversationId, cwd, includeCompleted });
@@ -600,8 +590,8 @@ export class PiJobManager {
   }
 
   async steerJob(args = {}) {
-    const jobId = typeof args.jobId === "string" ? args.jobId.trim() : "";
-    const message = typeof args.message === "string" ? args.message.trim() : "";
+    const jobId = trimToNull(args.jobId);
+    const message = trimToNull(args.message);
     const behavior = args.behavior === "follow_up" ? "follow_up" : "steer";
 
     if (!jobId) {
@@ -634,7 +624,7 @@ export class PiJobManager {
   }
 
   async abortJob(args = {}) {
-    const jobId = typeof args.jobId === "string" ? args.jobId.trim() : "";
+    const jobId = trimToNull(args.jobId);
     if (!jobId) {
       throw new Error("`jobId` is required.");
     }
@@ -687,7 +677,12 @@ export class PiJobManager {
   async close() {
     const closingTasks = [];
     for (const [, active] of this.activeJobs) {
-      closingTasks.push(active.worker.abortAndWait(1_500).then(() => active.worker.close({ forceAfterMs: 1_500 })).catch(() => {}));
+      closingTasks.push(
+        active.worker
+          .abortAndWait(1_500)
+          .then(() => active.worker.close({ forceAfterMs: 1_500 }))
+          .catch(() => {})
+      );
     }
     this.activeJobs.clear();
 

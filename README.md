@@ -7,7 +7,7 @@ An Antigravity-native plugin that dispatches local [Pi coding agent](https://pi.
 - **Zero runtime dependencies** (pure Node.js >= 18.18 ESM) — installs directly with `agy plugin install`.
 - **Per-job `pi --mode rpc` worker pool**:
   - True concurrent execution (one isolated RPC worker process per active job).
-  - Warm idle worker caching (5-minute TTL, LRU eviction) for fast multi-turn follow-ups, plus seamless cold resume via `pi --session <sessionFile>` after eviction or server restart.
+  - Warm idle worker caching (3-minute TTL, LRU pool capped at 2 workers by default to bound idle RSS) for fast multi-turn follow-ups, plus seamless cold resume via `pi --session <sessionFile>` after eviction, abort/failure, or server restart.
   - Native Pi session persistence — take over any dispatched session in your terminal with `pi --session <sessionFile>`.
 - **Fail-closed capability isolation & deadlock protection**:
   - `mode: "read-only"` enforces `--tools read,grep,find,ls --no-mcp --no-extensions --no-approve`.
