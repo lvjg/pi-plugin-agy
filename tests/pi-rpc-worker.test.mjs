@@ -10,6 +10,7 @@ import { consumeLines } from "../scripts/lib/process.mjs";
 import {
   PiRpcWorker,
   buildPiRpcArgs,
+  isTransientNetworkError,
   normalizeWorkerConfig
 } from "../scripts/lib/pi-rpc-worker.mjs";
 
@@ -243,4 +244,19 @@ test("consumeLines handles multi-line chunks, CRLF, and incomplete tails cleanly
   tail = consumeLines(tail + "d\n\ne\n", (l) => lines.push(l));
   assert.deepEqual(lines, ["a", "b", "cd", "", "e"]);
   assert.equal(tail, "");
+});
+
+test("isTransientNetworkError distinguishes transient network failures from permanent errors", () => {
+  assert.equal(
+    isTransientNetworkError(
+      "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
+    ),
+    true
+  );
+  assert.equal(isTransientNetworkError("HTTP 503 Service Temporarily Unavailable"), true);
+  assert.equal(isTransientNetworkError("socket hang up (ECONNRESET)"), true);
+  assert.equal(isTransientNetworkError("simulated provider quota exceeded"), false);
+  assert.equal(isTransientNetworkError("HTTP 401 unauthorized invalid_api_key"), false);
+  assert.equal(isTransientNetworkError("context_length_exceeded"), false);
+  assert.equal(isTransientNetworkError(null), false);
 });

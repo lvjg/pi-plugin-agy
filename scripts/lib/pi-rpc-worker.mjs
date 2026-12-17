@@ -15,6 +15,19 @@ const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_RECENT_EVENTS = 30;
 const MAX_WARNINGS = 20;
 
+const NON_TRANSIENT_ERROR_RE =
+  /\b(401|403|invalid_api_key|unauthorized|forbidden|insufficient_quota|quota exceeded|context_length_exceeded|invalid_request_error)\b/i;
+const TRANSIENT_ERROR_RE =
+  /\b(UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|502|503|504|529|429)\b|connect timeout|fetch failed|socket hang up|network error|temporarily unavailable|overloaded|rate limit/i;
+
+export function isTransientNetworkError(message) {
+  const text = trimToNull(message);
+  if (!text || NON_TRANSIENT_ERROR_RE.test(text)) {
+    return false;
+  }
+  return TRANSIENT_ERROR_RE.test(text);
+}
+
 function recoverableError(message) {
   const err = new Error(message);
   err.recoverable = true;
@@ -204,6 +217,23 @@ function formatModelLabel(model) {
     return `${model.provider}/${model.id}`;
   }
   return model.id ?? null;
+}
+
+function defaultAbortReasonMessage(reason, timeoutMs) {
+  switch (reason) {
+    case "timeout":
+      return `Turn timed out after ${Math.round(timeoutMs / 1000)}s and was aborted.`;
+    case "signal":
+      return "Aborted due to caller/MCP request cancellation.";
+    case "explicit":
+      return "Aborted via pi_abort.";
+    case "orphan_timeout":
+      return "Detached worker was not awaited before orphan grace expired and was auto-aborted.";
+    case "max_lifetime":
+      return "Worker exceeded maximum lifetime and was aborted.";
+    default:
+      return null;
+  }
 }
 
 export class PiRpcWorker {
@@ -561,7 +591,6 @@ export class PiRpcWorker {
       }
       case "message_end": {
         if (event.message && event.message.role === "assistant") {
-          // Retain only stop metadata rather than the full message content/thinking payload.
           this.activeTurn.lastAssistantStop = {
             stopReason: event.message.stopReason ?? null,
             errorMessage: event.message.errorMessage ?? null
@@ -710,7 +739,7 @@ export class PiRpcWorker {
     }
 
     const startedAtMs = Date.now();
-    const timeoutMs = options.timeoutMs ?? 600_000;
+    const timeoutMs = options.timeoutMs ?? 0;
     const signal = options.signal;
 
     // Fast-fail if already aborted before dispatching any RPC command or arming timers.
@@ -718,6 +747,7 @@ export class PiRpcWorker {
       return {
         status: "aborted",
         aborted: true,
+        abortedBy: "signal",
         disposition: null,
         error: "Aborted before prompt was dispatched.",
         output: "",
@@ -743,6 +773,7 @@ export class PiRpcWorker {
       startedAtMs,
       settled: false,
       abortedBy: null,
+      abortMessage: null,
       exitedUnexpectedly: false,
       exitError: null,
       resolveSettled,
@@ -764,10 +795,13 @@ export class PiRpcWorker {
     };
 
     let timeoutTimer = null;
+    let softTimer = null;
     const onSignalAbort = () => {
       if (this.activeTurn === turn && !turn.settled) {
-        turn.abortedBy = "signal";
-        void this.abortAndWait(5_000, turn);
+        void this.abortAndWait(5_000, turn, {
+          reason: "signal",
+          message: "Aborted due to caller/MCP request cancellation."
+        });
       }
     };
 
@@ -785,11 +819,36 @@ export class PiRpcWorker {
         markTurnSettled(settledResult);
       } else {
         if (timeoutMs > 0) {
+          const softLeadMs =
+            typeof options.softDeadlineLeadMs === "number"
+              ? options.softDeadlineLeadMs
+              : timeoutMs >= 60_000
+                ? Math.min(75_000, Math.max(20_000, Math.round(timeoutMs * 0.12)))
+                : 0;
+
+          if (softLeadMs > 0 && softLeadMs < timeoutMs) {
+            softTimer = setTimeout(() => {
+              if (this.activeTurn === turn && !turn.settled) {
+                const remainSec = Math.max(1, Math.round(softLeadMs / 1000));
+                this.recordTurnWarning(
+                  `Soft deadline notice sent (~${remainSec}s remaining); asked worker to summarize and wrap up.`
+                );
+                void this.steer(
+                  `[pi-bridge time budget] About ${remainSec}s remaining before hard timeout. Stop starting new explorations or edits; immediately summarize completed work, touched files, verification results, and remaining items so the caller can resume cleanly if needed.`,
+                  "steer"
+                ).catch(() => {});
+              }
+            }, timeoutMs - softLeadMs);
+            softTimer.unref?.();
+          }
+
           timeoutTimer = setTimeout(() => {
             if (this.activeTurn === turn && !turn.settled) {
-              turn.abortedBy = "timeout";
-              this.recordTurnWarning(`Turn exceeded timeout (${Math.round(timeoutMs / 1000)}s); sending abort.`);
-              void this.abortAndWait(5_000, turn);
+              void this.abortAndWait(5_000, turn, {
+                reason: "timeout",
+                message: `Turn timed out after ${Math.round(timeoutMs / 1000)}s and was aborted.`,
+                warning: `Turn exceeded timeout (${Math.round(timeoutMs / 1000)}s); sending abort.`
+              });
             }
           }, timeoutMs);
           timeoutTimer.unref?.();
@@ -830,13 +889,14 @@ export class PiRpcWorker {
       if (settledResult.exited && turn.exitedUnexpectedly) {
         status = "failed";
         error = settledResult.exitError || "pi RPC worker exited unexpectedly.";
-      } else if (abortedBy === "timeout") {
+      } else if (abortedBy !== null) {
         status = "aborted";
         aborted = true;
-        error = `Turn timed out after ${Math.round(timeoutMs / 1000)}s and was aborted.`;
-      } else if (settledResult.aborted || abortedBy !== null || lastStop?.stopReason === "aborted") {
+        error = turn.abortMessage ?? defaultAbortReasonMessage(abortedBy, timeoutMs);
+      } else if (settledResult.aborted || lastStop?.stopReason === "aborted") {
         status = "aborted";
         aborted = true;
+        error = lastStop?.errorMessage || "Turn was aborted.";
       } else if (lastStop?.stopReason === "error") {
         status = "failed";
         error = lastStop.errorMessage || "Model returned an error stopReason.";
@@ -845,6 +905,7 @@ export class PiRpcWorker {
       return {
         status,
         aborted,
+        abortedBy,
         disposition,
         error,
         output: output ?? "",
@@ -869,8 +930,9 @@ export class PiRpcWorker {
       return {
         status: turn.abortedBy ? "aborted" : "failed",
         aborted: Boolean(turn.abortedBy),
+        abortedBy: turn.abortedBy,
         disposition: null,
-        error: safeErrorMessage(err),
+        error: turn.abortMessage || safeErrorMessage(err),
         output: "",
         durationMs: Date.now() - startedAtMs,
         sessionId: this.sessionId,
@@ -884,6 +946,9 @@ export class PiRpcWorker {
         warnings: snapshot.warnings
       };
     } finally {
+      if (softTimer) {
+        clearTimeout(softTimer);
+      }
       if (timeoutTimer) {
         clearTimeout(timeoutTimer);
       }
@@ -909,13 +974,20 @@ export class PiRpcWorker {
     return this.request({ type, message }, 10_000);
   }
 
-  async abortAndWait(graceMs = 5_000, targetTurn = this.activeTurn) {
+  async abortAndWait(graceMs = 5_000, targetTurn = this.activeTurn, options = {}) {
     const turn = targetTurn;
     if (!turn || turn.settled || this.activeTurn !== turn) {
       return { settled: true, forcedClose: false };
     }
+    const reason = options.reason || "explicit";
     if (!turn.abortedBy) {
-      turn.abortedBy = "explicit";
+      turn.abortedBy = reason;
+      if (options.message) {
+        turn.abortMessage = options.message;
+      }
+      if (options.warning) {
+        this.recordTurnWarning(options.warning);
+      }
     }
     if (!this.isAlive) {
       return { settled: true, forcedClose: false };

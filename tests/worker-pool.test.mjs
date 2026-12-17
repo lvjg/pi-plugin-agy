@@ -372,3 +372,202 @@ test("PiStateStore caches reads via stat and bounds oversized persisted output",
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("PiJobManager supports onTimeout='detach' + pi_wait extension, completed-while-detached cache, and orphan auto-abort", async () => {
+  const tmpDir = makeTempDir("pi-pool-detach-");
+  const manager = new PiJobManager({
+    piBin: process.execPath,
+    piBinArgsPrefix: [FIXTURE],
+    stateDir: path.join(tmpDir, "state"),
+    sessionDir: path.join(tmpDir, "sessions"),
+    orphanGraceMs: 250,
+    abortGraceMs: 500
+  });
+
+  try {
+    // 1. Timeout headroom rejects values too close to MCP ceiling
+    await assert.rejects(
+      () => manager.runTask({ prompt: "hi", cwd: tmpDir, timeoutSeconds: 1800 }),
+      /must be between 5 and 1680/
+    );
+
+    // 2. Default onTimeout='detach' returns live checkpoint without interrupting worker, then pi_wait finishes losslessly
+    const checkpoint = await manager.runTask(
+      { prompt: "SLOW:320", cwd: tmpDir, mode: "workspace-write", conversationId: "conv-detach" },
+      { timeoutMs: 100 }
+    );
+    assert.equal(checkpoint.status, "running");
+    assert.equal(checkpoint.detached, true);
+    assert.ok(checkpoint.jobId);
+    assert.ok(checkpoint.sessionId);
+    assert.ok(Array.isArray(checkpoint.lastEvents) && checkpoint.lastEvents.length > 0);
+
+    // Detached job is visible in pi_status with detached=true and still locks its session
+    const statusLive = manager.getStatus({ jobId: checkpoint.jobId });
+    assert.equal(statusLive.live, true);
+    assert.equal(statusLive.detached, true);
+    await assert.rejects(
+      () =>
+        manager.runTask({
+          prompt: "conflict while detached",
+          cwd: tmpDir,
+          mode: "workspace-write",
+          sessionId: checkpoint.sessionId
+        }),
+      /Use pi_wait, pi_steer, or pi_abort/
+    );
+
+    // Extending with pi_wait collects the exact uninterrupted completed output
+    const finished = await manager.waitJob({ jobId: checkpoint.jobId }, { timeoutMs: 2_000 });
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.detached, false);
+    assert.match(finished.output, /^slow-done:turn=1/);
+
+    // 3. Detached job with >64 KiB output finishes BEFORE pi_wait -> pi_wait returns full untruncated payload
+    const hugeCheckpoint = await manager.runTask(
+      { prompt: "HUGE_SLOW:150", cwd: tmpDir, mode: "read-only", conversationId: "conv-detach" },
+      { timeoutMs: 60 }
+    );
+    assert.equal(hugeCheckpoint.status, "running");
+    await new Promise((r) => setTimeout(r, 220));
+    const hugeFinal = await manager.waitJob({ jobId: hugeCheckpoint.jobId }, { timeoutMs: 1_000 });
+    assert.equal(hugeFinal.status, "completed");
+    assert.equal(hugeFinal.output.length, 70 * 1024);
+
+    // 4. Forgotten detached worker auto-aborts after orphanGraceMs
+    const orphanCheckpoint = await manager.runTask(
+      { prompt: "SLOW:5000", cwd: tmpDir, mode: "workspace-write", conversationId: "conv-detach" },
+      { timeoutMs: 80 }
+    );
+    assert.equal(orphanCheckpoint.status, "running");
+    await new Promise((r) => setTimeout(r, 420));
+    const orphanStatus = manager.getStatus({ jobId: orphanCheckpoint.jobId });
+    assert.equal(orphanStatus.status, "aborted");
+    assert.equal(orphanStatus.live, false);
+    assert.match(orphanStatus.error, /not awaited/);
+
+    // 5. pi_status pagination via limit
+    const paged = manager.getStatus({ conversationId: "conv-detach", limit: 2 });
+    assert.equal(paged.totalMatched, 3);
+    assert.equal(paged.returnedCount, 2);
+    assert.equal(paged.jobs.length, 2);
+  } finally {
+    await manager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("PiJobManager supports onTimeout='abort' soft-steer wrap-up, warm retention after abort, and transient network retry", async () => {
+  const tmpDir = makeTempDir("pi-pool-resilience-");
+  const manager = new PiJobManager({
+    piBin: process.execPath,
+    piBinArgsPrefix: [FIXTURE],
+    stateDir: path.join(tmpDir, "state"),
+    sessionDir: path.join(tmpDir, "sessions"),
+    abortedIdleTtlMs: 10_000,
+    transientRetryCooldownMs: 60,
+    abortGraceMs: 500
+  });
+
+  try {
+    // 1. onTimeout='abort' sends soft deadline steer before hard timeout, letting worker wrap up cleanly
+    const wrapped = await manager.runTask(
+      {
+        prompt: "STEER_WRAPUP",
+        cwd: tmpDir,
+        mode: "read-only",
+        onTimeout: "abort",
+        conversationId: "conv-res"
+      },
+      { timeoutMs: 400, softDeadlineLeadMs: 250 }
+    );
+    assert.equal(wrapped.status, "completed");
+    assert.match(wrapped.output, /^wrapped-up-on-steer:\[pi-bridge time budget\]/);
+    assert.ok(wrapped.warnings.some((w) => w.includes("Soft deadline notice sent")));
+
+    // 2. Gracefully aborted turn parks warm worker for short TTL so immediate resume reuses the same process!
+    const aborted = await manager.runTask(
+      {
+        prompt: "SLOW:5000",
+        cwd: tmpDir,
+        mode: "workspace-write",
+        onTimeout: "abort",
+        conversationId: "conv-res"
+      },
+      { timeoutMs: 120, softDeadlineLeadMs: 0 }
+    );
+    assert.equal(aborted.status, "aborted");
+    assert.ok(Array.isArray(aborted.lastEvents) && aborted.lastEvents.length > 0);
+    assert.equal(manager.getStatus({ jobId: aborted.jobId }).warmWorkerCached, true);
+
+    const warmResumed = await manager.runTask({
+      prompt: "resume right after abort",
+      cwd: tmpDir,
+      mode: "workspace-write",
+      sessionId: aborted.sessionId,
+      conversationId: "conv-res"
+    });
+    assert.equal(warmResumed.status, "completed");
+    assert.equal(warmResumed.reusedWarm, true);
+    assert.equal(warmResumed.coldResumed, false);
+
+    // 3. Transient UND_ERR_CONNECT_TIMEOUT automatically cools down and recovers inside the same session
+    const recovered = await manager.runTask({
+      prompt: "TRANSIENT_ONCE",
+      cwd: tmpDir,
+      mode: "read-only",
+      conversationId: "conv-res"
+    });
+    assert.equal(recovered.status, "completed");
+    assert.match(JSON.parse(recovered.output).prompt, /transient network error/i);
+    assert.equal(recovered.toolSummary.read.calls, 2);
+    assert.ok(recovered.warnings.some((w) => w.includes("UND_ERR_CONNECT_TIMEOUT")));
+
+    // 4. Exhausted transient retries still park healthy worker for short warm resume and surface lastEvents
+    const stillFailed = await manager.runTask({
+      prompt: "TRANSIENT_ALWAYS",
+      cwd: tmpDir,
+      mode: "read-only",
+      transientRetries: 1,
+      conversationId: "conv-res"
+    });
+    assert.equal(stillFailed.status, "failed");
+    assert.match(stillFailed.error, /UND_ERR_CONNECT_TIMEOUT/);
+    assert.ok(Array.isArray(stillFailed.lastEvents) && stillFailed.lastEvents.length > 0);
+    assert.equal(manager.getStatus({ jobId: stillFailed.jobId }).warmWorkerCached, true);
+
+    // 5. pi_abort during transient retry cooldown cancels immediately without waiting full cooldown
+    const slowCooldownManager = new PiJobManager({
+      piBin: process.execPath,
+      piBinArgsPrefix: [FIXTURE],
+      stateDir: path.join(tmpDir, "state2"),
+      sessionDir: path.join(tmpDir, "sessions"),
+      transientRetryCooldownMs: 10_000,
+      abortGraceMs: 500
+    });
+    try {
+      const p = slowCooldownManager.runTask({
+        prompt: "TRANSIENT_ALWAYS",
+        cwd: tmpDir,
+        mode: "read-only",
+        conversationId: "conv-abort-cooldown"
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const activeList = slowCooldownManager.getStatus({
+        conversationId: "conv-abort-cooldown",
+        includeCompleted: false
+      });
+      assert.equal(activeList.jobs.length, 1);
+      const t0 = Date.now();
+      await slowCooldownManager.abortJob({ jobId: activeList.jobs[0].jobId });
+      const res = await p;
+      assert.equal(res.status, "aborted");
+      assert.ok(Date.now() - t0 < 1_000);
+    } finally {
+      await slowCooldownManager.close();
+    }
+  } finally {
+    await manager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -104,7 +104,7 @@ test("MCP dispatcher handles initialize, tools/list, tools/call, and notificatio
 
     await handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     const toolNames = sent[1].result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, ["pi_run", "pi_status", "pi_steer", "pi_abort", "pi_setup"]);
+    assert.deepEqual(toolNames, ["pi_run", "pi_wait", "pi_status", "pi_steer", "pi_abort", "pi_setup"]);
 
     // Successful pi_run
     await handle({
@@ -141,6 +141,49 @@ test("MCP dispatcher handles initialize, tools/list, tools/call, and notificatio
     assert.ok(cancelResp);
     assert.equal(cancelResp.result.structuredContent.status, "aborted");
     assert.equal(cancelResp.result.structuredContent.aborted, true);
+    assert.match(cancelResp.result.structuredContent.error, /cancellation/i);
+
+    // notifications/cancelled on pi_wait detaches cleanly WITHOUT aborting the running worker
+    const detachedRun = await manager.runTask(
+      { prompt: "SLOW:400", cwd: tmpDir, conversationId: "conv-mcp", onTimeout: "detach" },
+      { timeoutMs: 80 }
+    );
+    assert.equal(detachedRun.status, "running");
+    assert.equal(detachedRun.detached, true);
+
+    const waitCall = handle({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "pi_wait",
+        arguments: { jobId: detachedRun.jobId, timeoutSeconds: 10 }
+      }
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    await handle({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 5 }
+    });
+    await waitCall;
+
+    const waitCancelResp = sent.find((m) => m.id === 5);
+    assert.equal(waitCancelResp.result.structuredContent.status, "running");
+    assert.equal(waitCancelResp.result.structuredContent.detached, true);
+
+    // Worker kept running and finishes cleanly on subsequent pi_wait
+    await handle({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "pi_wait",
+        arguments: { jobId: detachedRun.jobId, timeoutSeconds: 10 }
+      }
+    });
+    const finalWaitResp = sent.find((m) => m.id === 6);
+    assert.equal(finalWaitResp.result.structuredContent.status, "completed");
   } finally {
     await manager.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

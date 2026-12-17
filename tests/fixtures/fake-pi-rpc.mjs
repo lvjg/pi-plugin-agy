@@ -100,8 +100,10 @@ let thinkingLevel = getFlag("--thinking") || "high";
 let isStreaming = false;
 let lastAssistantText = history.length > 0 ? history[history.length - 1].output : null;
 let totalToolCalls = 0;
+let stickyTransientFail = false;
 let activeTimer = null;
 let activeAbortHandler = null;
+let activeSteerHook = null;
 let activeSteered = [];
 const pendingUiResolvers = new Map();
 
@@ -174,6 +176,97 @@ function startTurn(message) {
         message: "Proceed?"
       });
     }, 20);
+    return;
+  }
+
+  if (message.startsWith("TRANSIENT_ONCE")) {
+    setTimeout(() => {
+      totalToolCalls += 1;
+      emit({ type: "tool_execution_start", toolCallId: "tc-tr", toolName: "read", args: { path: "index.ts" } });
+      emit({ type: "tool_execution_end", toolCallId: "tc-tr", toolName: "read", result: "ok", isError: false, durationMs: 4 });
+      lastAssistantText = "";
+      emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage:
+            "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
+        }
+      });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }, 20);
+    return;
+  }
+
+  if (message.startsWith("TRANSIENT_ALWAYS") || stickyTransientFail) {
+    stickyTransientFail = true;
+    setTimeout(() => {
+      lastAssistantText = "";
+      emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage:
+            "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
+        }
+      });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }, 20);
+    return;
+  }
+
+  if (message.startsWith("STEER_WRAPUP")) {
+    totalToolCalls += 1;
+    emit({ type: "tool_execution_start", toolCallId: "tc-wrap", toolName: "read", args: { path: "big-audit.ts" } });
+    activeAbortHandler = () => {
+      if (activeTimer) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      activeSteerHook = null;
+      lastAssistantText = "hard-aborted-wrapup";
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: true });
+    };
+    activeSteerHook = (steerMsg) => {
+      if (activeTimer) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      activeAbortHandler = null;
+      activeSteerHook = null;
+      emit({ type: "tool_execution_end", toolCallId: "tc-wrap", toolName: "read", result: "ok", isError: false, durationMs: 25 });
+      lastAssistantText = `wrapped-up-on-steer:${steerMsg.slice(0, 40)}`;
+      appendHistory({ prompt: message, output: lastAssistantText });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    };
+    activeTimer = setTimeout(() => {
+      activeTimer = null;
+      activeAbortHandler = null;
+      activeSteerHook = null;
+      lastAssistantText = "finished-without-steer";
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }, 10_000);
+    return;
+  }
+
+  if (message.startsWith("HUGE_SLOW:")) {
+    const ms = Number(message.slice(10).split(/\s+/)[0]) || 250;
+    activeTimer = setTimeout(() => {
+      activeTimer = null;
+      lastAssistantText = "H".repeat(70 * 1024);
+      appendHistory({ prompt: message, output: "huge" });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }, ms);
     return;
   }
 
@@ -309,6 +402,11 @@ function handleCommand(cmd) {
     case "steer":
       activeSteered.push(`steer:${cmd.message}`);
       respondOk(cmd.id, "steer", { disposition: "queued" });
+      if (activeSteerHook) {
+        const fn = activeSteerHook;
+        activeSteerHook = null;
+        fn(String(cmd.message || ""));
+      }
       return;
     case "follow_up":
       activeSteered.push(`follow_up:${cmd.message}`);

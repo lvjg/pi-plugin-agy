@@ -9,9 +9,9 @@ import { PiJobManager } from "./lib/worker-pool.mjs";
 function readPackageVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    return trimToNull(pkg.version) ?? "0.1.0";
+    return trimToNull(pkg.version) ?? "0.2.0";
   } catch {
-    return "0.1.0";
+    return "0.2.0";
   }
 }
 
@@ -26,7 +26,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "pi_run",
     description:
-      "Dispatch a local Pi coding agent worker (or resume an existing Pi sessionId) via headless RPC and return the authoritative result, session metadata, token stats, and tool summary upon completion.",
+      "Dispatch a local Pi coding agent worker (or resume an existing Pi sessionId) via headless RPC. Returns immediately as soon as the turn finishes; if timeoutSeconds elapses first, default onTimeout='detach' leaves the worker running and returns a progress checkpoint so you can extend via pi_wait without interruption.",
     inputSchema: {
       type: "object",
       required: ["prompt", "cwd"],
@@ -105,9 +105,25 @@ export const TOOL_DEFINITIONS = [
         timeoutSeconds: {
           type: "integer",
           minimum: 5,
-          maximum: 900,
+          maximum: 1680,
           default: 600,
-          description: "Maximum seconds to wait before aborting the Pi turn."
+          description:
+            "Wait window in seconds before applying onTimeout (default 600s, max 1680s to stay safely below the 1800s MCP transport ceiling). Early completion returns immediately."
+        },
+        onTimeout: {
+          type: "string",
+          enum: ["detach", "abort"],
+          default: "detach",
+          description:
+            "Behavior when timeoutSeconds elapses while still running. 'detach' (default) returns a running checkpoint without interrupting the worker so you can call pi_wait(jobId) to extend; 'abort' sends a soft wrap-up steer then hard-aborts."
+        },
+        transientRetries: {
+          type: "integer",
+          minimum: 0,
+          maximum: 3,
+          default: 1,
+          description:
+            "Automatic cooldown retries (15s backoff) inside the same Pi session if upstream hits a transient network timeout (e.g. UND_ERR_CONNECT_TIMEOUT)."
         },
         conversationId: {
           type: "string",
@@ -117,9 +133,39 @@ export const TOOL_DEFINITIONS = [
     }
   },
   {
+    name: "pi_wait",
+    description:
+      "Continue waiting on a running (or recently finished) Pi job without interrupting it. Returns immediately when the job completes, or detaches again with fresh progress if timeoutSeconds elapses.",
+    inputSchema: {
+      type: "object",
+      required: ["jobId"],
+      properties: {
+        jobId: {
+          type: "string",
+          minLength: 1,
+          description: "The Pi jobId returned by pi_run or pi_status."
+        },
+        timeoutSeconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 1680,
+          default: 600,
+          description: "Additional wait window in seconds (returns immediately upon completion)."
+        },
+        onTimeout: {
+          type: "string",
+          enum: ["detach", "abort"],
+          default: "detach",
+          description:
+            "'detach' (default) returns a fresh checkpoint while leaving the worker running; 'abort' sends a soft wrap-up steer then hard-aborts at the end of this slice."
+        }
+      }
+    }
+  },
+  {
     name: "pi_status",
     description:
-      "List active and recent Pi jobs for this conversation, or inspect detailed live progress, tool events, stats, and output for a specific jobId.",
+      "List active and recent Pi jobs for this conversation (paginated via limit), or inspect detailed live progress, tool events, stats, and output for a specific jobId.",
     inputSchema: {
       type: "object",
       properties: {
@@ -140,6 +186,13 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           default: true,
           description: "Whether to include finished jobs in the list."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          default: 10,
+          description: "Maximum number of jobs returned when listing (default 10)."
         }
       }
     }
@@ -221,6 +274,8 @@ export function createMcpDispatcher(manager, writeJsonRpc = defaultWriteJsonRpc)
     switch (name) {
       case "pi_run":
         return manager.runTask(args, { signal });
+      case "pi_wait":
+        return manager.waitJob(args, { signal });
       case "pi_status":
         return manager.getStatus(args);
       case "pi_steer":
@@ -241,7 +296,8 @@ export function createMcpDispatcher(manager, writeJsonRpc = defaultWriteJsonRpc)
 
     const { id, method, params } = msg;
 
-    // Handle MCP cancellation notifications so cancelled pi_run calls abort their worker.
+    // Handle MCP cancellation notifications so cancelled pi_run calls abort their worker
+    // (and cancelled pi_wait calls detach cleanly without killing the worker).
     if (id === undefined) {
       if (method === "notifications/cancelled" && params?.requestId !== undefined) {
         const controller = inFlightControllers.get(params.requestId);
@@ -278,7 +334,8 @@ export function createMcpDispatcher(manager, writeJsonRpc = defaultWriteJsonRpc)
           inFlightControllers.set(id, controller);
           try {
             const result = await dispatchTool(toolName, toolArgs, controller.signal);
-            const isFailedExecution = toolName === "pi_run" && result?.status === "failed";
+            const isFailedExecution =
+              (toolName === "pi_run" || toolName === "pi_wait") && result?.status === "failed";
             sendResult(id, formatToolResult(result, isFailedExecution));
           } catch (toolErr) {
             sendResult(
