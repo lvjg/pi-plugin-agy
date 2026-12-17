@@ -10,7 +10,6 @@ import { consumeLines } from "../scripts/lib/process.mjs";
 import {
   PiRpcWorker,
   buildPiRpcArgs,
-  isTransientNetworkError,
   normalizeWorkerConfig
 } from "../scripts/lib/pi-rpc-worker.mjs";
 
@@ -246,17 +245,34 @@ test("consumeLines handles multi-line chunks, CRLF, and incomplete tails cleanly
   assert.equal(tail, "");
 });
 
-test("isTransientNetworkError distinguishes transient network failures from permanent errors", () => {
-  assert.equal(
-    isTransientNetworkError(
-      "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
-    ),
-    true
-  );
-  assert.equal(isTransientNetworkError("HTTP 503 Service Temporarily Unavailable"), true);
-  assert.equal(isTransientNetworkError("socket hang up (ECONNRESET)"), true);
-  assert.equal(isTransientNetworkError("simulated provider quota exceeded"), false);
-  assert.equal(isTransientNetworkError("HTTP 401 unauthorized invalid_api_key"), false);
-  assert.equal(isTransientNetworkError("context_length_exceeded"), false);
-  assert.equal(isTransientNetworkError(null), false);
+test("PiRpcWorker classifies retryableFailure strictly from Pi auto_retry_start/end protocol events", async () => {
+  const tmpDir = makeTempDir("pi-worker-retry-signal-");
+  const sessionDir = path.join(tmpDir, "sessions");
+  const worker = new PiRpcWorker({
+    piBin: process.execPath,
+    piBinArgsPrefix: [FIXTURE],
+    config: { cwd: tmpDir, mode: "read-only", sessionDir }
+  });
+
+  try {
+    await worker.start();
+
+    // Exhausted auto-retry budget (attempt 3 of 3) -> retryableFailure=true regardless of error wording
+    const exhausted = await worker.runPrompt("TRANSIENT_ONCE");
+    assert.equal(exhausted.status, "failed");
+    assert.equal(exhausted.retryableFailure, true);
+
+    // Mid-retry switch to non-retryable error (attempt 1 < maxAttempts 3) -> retryableFailure=false
+    const permanentMidRetry = await worker.runPrompt("RETRY_THEN_PERMANENT");
+    assert.equal(permanentMidRetry.status, "failed");
+    assert.equal(permanentMidRetry.retryableFailure, false);
+
+    // Direct non-retryable model error (no auto_retry events) -> retryableFailure=false
+    const directErr = await worker.runPrompt("MODEL_ERROR");
+    assert.equal(directErr.status, "failed");
+    assert.equal(directErr.retryableFailure, false);
+  } finally {
+    await worker.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

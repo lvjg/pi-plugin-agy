@@ -511,7 +511,7 @@ test("PiJobManager supports onTimeout='abort' soft-steer wrap-up, warm retention
     assert.equal(warmResumed.reusedWarm, true);
     assert.equal(warmResumed.coldResumed, false);
 
-    // 3. Transient UND_ERR_CONNECT_TIMEOUT automatically cools down and recovers inside the same session
+    // 3. Exhausted Pi auto_retry_end(success: false, attempt >= maxAttempts) triggers cooldown retry regardless of error wording
     const recovered = await manager.runTask({
       prompt: "TRANSIENT_ONCE",
       cwd: tmpDir,
@@ -521,7 +521,18 @@ test("PiJobManager supports onTimeout='abort' soft-steer wrap-up, warm retention
     assert.equal(recovered.status, "completed");
     assert.match(JSON.parse(recovered.output).prompt, /transient network error/i);
     assert.equal(recovered.toolSummary.read.calls, 2);
-    assert.ok(recovered.warnings.some((w) => w.includes("UND_ERR_CONNECT_TIMEOUT")));
+    assert.ok(recovered.warnings.some((w) => w.includes("cooling down")));
+
+    // 3b. Mid-retry switch to non-retryable error (attempt < maxAttempts) does NOT trigger cooldown retry or warm park
+    const nonRetryable = await manager.runTask({
+      prompt: "RETRY_THEN_PERMANENT",
+      cwd: tmpDir,
+      mode: "read-only",
+      conversationId: "conv-res"
+    });
+    assert.equal(nonRetryable.status, "failed");
+    assert.equal(nonRetryable.warnings.some((w) => w.includes("cooling down")), false);
+    assert.equal(manager.getStatus({ jobId: nonRetryable.jobId }).warmWorkerCached, false);
 
     // 4. Exhausted transient retries still park healthy worker for short warm resume and surface lastEvents
     const stillFailed = await manager.runTask({
@@ -532,7 +543,7 @@ test("PiJobManager supports onTimeout='abort' soft-steer wrap-up, warm retention
       conversationId: "conv-res"
     });
     assert.equal(stillFailed.status, "failed");
-    assert.match(stillFailed.error, /UND_ERR_CONNECT_TIMEOUT/);
+    assert.match(stillFailed.error, /budget exhausted/);
     assert.ok(Array.isArray(stillFailed.lastEvents) && stillFailed.lastEvents.length > 0);
     assert.equal(manager.getStatus({ jobId: stillFailed.jobId }).warmWorkerCached, true);
 

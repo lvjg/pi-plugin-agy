@@ -181,19 +181,17 @@ function startTurn(message) {
 
   if (message.startsWith("TRANSIENT_ONCE")) {
     setTimeout(() => {
+      const errMsg = "upstream transient failure (provider code opaque)";
       totalToolCalls += 1;
       emit({ type: "tool_execution_start", toolCallId: "tc-tr", toolName: "read", args: { path: "index.ts" } });
       emit({ type: "tool_execution_end", toolCallId: "tc-tr", toolName: "read", result: "ok", isError: false, durationMs: 4 });
+      emit({ type: "auto_retry_start", attempt: 3, maxAttempts: 3, delayMs: 10, errorMessage: errMsg });
       lastAssistantText = "";
       emit({
         type: "message_end",
-        message: {
-          role: "assistant",
-          stopReason: "error",
-          errorMessage:
-            "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
-        }
+        message: { role: "assistant", stopReason: "error", errorMessage: errMsg }
       });
+      emit({ type: "auto_retry_end", success: false, attempt: 3, finalError: errMsg });
       isStreaming = false;
       emit({ type: "agent_settled", aborted: false });
     }, 20);
@@ -203,16 +201,30 @@ function startTurn(message) {
   if (message.startsWith("TRANSIENT_ALWAYS") || stickyTransientFail) {
     stickyTransientFail = true;
     setTimeout(() => {
+      const errMsg = "upstream transient failure (budget exhausted)";
+      emit({ type: "auto_retry_start", attempt: 3, maxAttempts: 3, delayMs: 10, errorMessage: errMsg });
       lastAssistantText = "";
       emit({
         type: "message_end",
-        message: {
-          role: "assistant",
-          stopReason: "error",
-          errorMessage:
-            "fetch failed: Connect Timeout Error (attempted address: chatgpt.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)"
-        }
+        message: { role: "assistant", stopReason: "error", errorMessage: errMsg }
       });
+      emit({ type: "auto_retry_end", success: false, attempt: 3, finalError: errMsg });
+      isStreaming = false;
+      emit({ type: "agent_settled", aborted: false });
+    }, 20);
+    return;
+  }
+
+  if (message.startsWith("RETRY_THEN_PERMANENT")) {
+    setTimeout(() => {
+      emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 10, errorMessage: "temporary glitch" });
+      lastAssistantText = "";
+      emit({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "non-retryable provider rejection" }
+      });
+      // Attempt 1 < maxAttempts 3: Pi stopped retrying because the new error was non-retryable.
+      emit({ type: "auto_retry_end", success: false, attempt: 1, finalError: "non-retryable provider rejection" });
       isStreaming = false;
       emit({ type: "agent_settled", aborted: false });
     }, 20);

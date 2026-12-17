@@ -9,7 +9,6 @@ import {
   buildSoftDeadlineNotice,
   computeLaunchProfileKey,
   computeSoftDeadlineLeadMs,
-  isTransientNetworkError,
   normalizeWorkerConfig
 } from "./pi-rpc-worker.mjs";
 import { trimToNull } from "./process.mjs";
@@ -501,7 +500,7 @@ export class PiJobManager {
     };
   }
 
-  async finalizeJob(jobEntry, fields, { allowWarmPark }) {
+  async finalizeJob(jobEntry, fields, { allowWarmPark, retryableFailure = false }) {
     const { worker, record, config, preWarnings } = jobEntry;
     const finishedAt = new Date().toISOString();
 
@@ -525,11 +524,11 @@ export class PiJobManager {
 
     // Retain healthy workers for warm follow-up:
     // - completed: full idleTtlMs (default 5m)
-    // - gracefully aborted or transient network failure (worker still alive): short abortedIdleTtlMs (default 90s)
+    // - gracefully aborted or Pi-classified retryable failure (worker still alive): short abortedIdleTtlMs (default 90s)
     if (allowWarmPark && worker.isAlive && !config.ephemeral) {
       if (fields.status === "completed") {
         this.parkWarmWorker(worker, { ttlMs: this.idleTtlMs });
-      } else if (fields.status === "aborted" || isTransientNetworkError(fields.error)) {
+      } else if (fields.status === "aborted" || retryableFailure) {
         this.parkWarmWorker(worker, { ttlMs: this.abortedIdleTtlMs });
       } else {
         await worker.close().catch(() => {});
@@ -604,15 +603,15 @@ export class PiJobManager {
         ].slice(-30);
         lastResult = result;
 
-        // Cooldown retry once on transient upstream network errors if worker is healthy and lifetime allows.
+        // Cooldown retry once when Pi's own auto_retry_end event reports an exhausted retryable upstream failure.
         const elapsedMs = Date.now() - jobEntry.startedAtMs;
         const remainingLifetimeMs = this.maxLifetimeMs > 0 ? this.maxLifetimeMs - elapsedMs : Infinity;
         const shouldRetryTransient =
           result.status === "failed" &&
+          result.retryableFailure === true &&
           !jobEntry.abortRequested &&
           worker.isAlive &&
           retriesRemaining > 0 &&
-          isTransientNetworkError(result.error) &&
           remainingLifetimeMs > this.transientRetryCooldownMs + 15_000;
 
         if (!shouldRetryTransient) {
@@ -666,7 +665,7 @@ export class PiJobManager {
           error: finalError,
           stats: lastResult?.stats ?? null
         },
-        { allowWarmPark: true }
+        { allowWarmPark: true, retryableFailure: Boolean(lastResult?.retryableFailure) }
       );
     } catch (err) {
       return await this.finalizeJob(

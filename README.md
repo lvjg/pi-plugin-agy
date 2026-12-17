@@ -13,7 +13,7 @@ An Antigravity-native plugin that dispatches local [Pi coding agent](https://pi.
 - **Resilient worker pool & session continuity**:
   - True concurrent execution (one isolated `pi --mode rpc` process per active job).
   - Warm idle caching (capped at 2 workers by default to bound idle RSS: 5-minute TTL for completed turns, 90-second short TTL for gracefully aborted/transient-failed turns so immediate follow-ups reuse the warm process), plus seamless cold resume via `pi --session <sessionFile>`.
-  - Automatic cooldown retry (default 1 retry after 15s backoff) inside the same session for transient upstream network timeouts (e.g. `UND_ERR_CONNECT_TIMEOUT`).
+  - Automatic cooldown retry (default 1 retry after 15s backoff) inside the same session driven strictly by Pi's own `auto_retry_start` / `auto_retry_end` protocol events (no brittle error-string regexes). You can also tune `retry.maxRetries` / `retry.baseDelayMs` natively in `~/.pi/agent/settings.json`.
   - Native Pi session persistence — take over any dispatched session in your terminal with `pi --session <sessionFile>`.
 - **Fail-closed capability isolation & deadlock protection**:
   - `mode: "read-only"` enforces `--tools read,grep,find,ls --no-mcp --no-extensions --no-approve`.

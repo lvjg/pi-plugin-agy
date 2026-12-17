@@ -127,7 +127,7 @@ export const TOOL_DEFINITIONS = [
           maximum: 3,
           default: 1,
           description:
-            "Automatic cooldown retries (15s backoff) inside the same Pi session if upstream hits a transient network timeout (e.g. UND_ERR_CONNECT_TIMEOUT)."
+            "Automatic cooldown retries (15s backoff) inside the same Pi session when Pi's own auto_retry_end event reports an exhausted retryable upstream failure."
         },
         conversationId: {
           type: "string",

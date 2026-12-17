@@ -15,19 +15,6 @@ const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_RECENT_EVENTS = 30;
 const MAX_WARNINGS = 20;
 
-const NON_TRANSIENT_ERROR_RE =
-  /\b(401|403|invalid_api_key|unauthorized|forbidden|insufficient_quota|quota exceeded|context_length_exceeded|invalid_request_error)\b/i;
-const TRANSIENT_ERROR_RE =
-  /\b(UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|502|503|504|529|429)\b|connect timeout|fetch failed|socket hang up|network error|temporarily unavailable|overloaded|rate limit/i;
-
-export function isTransientNetworkError(message) {
-  const text = trimToNull(message);
-  if (!text || NON_TRANSIENT_ERROR_RE.test(text)) {
-    return false;
-  }
-  return TRANSIENT_ERROR_RE.test(text);
-}
-
 function recoverableError(message) {
   const err = new Error(message);
   err.recoverable = true;
@@ -606,10 +593,17 @@ export class PiRpcWorker {
             stopReason: event.message.stopReason ?? null,
             errorMessage: event.message.errorMessage ?? null
           };
+          if (event.message.stopReason !== "error") {
+            this.activeTurn.retryableFailureExhausted = false;
+          }
         }
         return;
       }
       case "auto_retry_start": {
+        if (typeof event.maxAttempts === "number" && event.maxAttempts > 0) {
+          this.activeTurn.autoRetryMaxAttempts = event.maxAttempts;
+        }
+        this.activeTurn.retryableFailureExhausted = false;
         this.pushTurnEvent({
           at: new Date().toISOString(),
           type: "auto_retry",
@@ -620,8 +614,16 @@ export class PiRpcWorker {
         return;
       }
       case "auto_retry_end": {
-        if (event.success === false && event.finalError) {
-          this.recordTurnWarning(`Auto-retry failed after ${event.attempt} attempt(s): ${event.finalError}`);
+        if (event.success === true) {
+          this.activeTurn.retryableFailureExhausted = false;
+        } else if (event.success === false) {
+          this.activeTurn.retryableFailureExhausted =
+            typeof event.attempt === "number" &&
+            this.activeTurn.autoRetryMaxAttempts > 0 &&
+            event.attempt >= this.activeTurn.autoRetryMaxAttempts;
+          if (event.finalError) {
+            this.recordTurnWarning(`Auto-retry failed after ${event.attempt} attempt(s): ${event.finalError}`);
+          }
         }
         return;
       }
@@ -757,6 +759,7 @@ export class PiRpcWorker {
       status,
       aborted = false,
       abortedBy = null,
+      retryableFailure = false,
       disposition = null,
       error = null,
       output = "",
@@ -766,6 +769,7 @@ export class PiRpcWorker {
       status,
       aborted,
       abortedBy,
+      retryableFailure,
       disposition,
       error,
       output,
@@ -810,6 +814,8 @@ export class PiRpcWorker {
       touchedFiles: new Set(),
       warnings: [],
       lastAssistantStop: null,
+      autoRetryMaxAttempts: 0,
+      retryableFailureExhausted: false,
       onUpdate: options.onUpdate
     };
     this.activeTurn = turn;
@@ -921,6 +927,7 @@ export class PiRpcWorker {
         status,
         aborted,
         abortedBy,
+        retryableFailure: status === "failed" && turn.retryableFailureExhausted,
         disposition,
         error,
         output: output ?? "",
