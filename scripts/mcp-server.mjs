@@ -22,6 +22,23 @@ const SERVER_INFO = {
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
 
+const TIMEOUT_SECONDS_SCHEMA = {
+  type: "integer",
+  minimum: 5,
+  maximum: 1680,
+  default: 600,
+  description:
+    "Wait window in seconds before applying onTimeout (default 600s, max 1680s to stay safely below the 1800s MCP transport ceiling). Early completion returns immediately."
+};
+
+const ON_TIMEOUT_SCHEMA = {
+  type: "string",
+  enum: ["detach", "abort"],
+  default: "detach",
+  description:
+    "Behavior when timeoutSeconds elapses while still running. 'detach' (default) returns a running checkpoint without interrupting the worker so you can call pi_wait(jobId) to extend; 'abort' sends a soft wrap-up steer then hard-aborts."
+};
+
 export const TOOL_DEFINITIONS = [
   {
     name: "pi_run",
@@ -102,21 +119,8 @@ export const TOOL_DEFINITIONS = [
           default: false,
           description: "When true, pass --no-session and close the worker immediately after completion."
         },
-        timeoutSeconds: {
-          type: "integer",
-          minimum: 5,
-          maximum: 1680,
-          default: 600,
-          description:
-            "Wait window in seconds before applying onTimeout (default 600s, max 1680s to stay safely below the 1800s MCP transport ceiling). Early completion returns immediately."
-        },
-        onTimeout: {
-          type: "string",
-          enum: ["detach", "abort"],
-          default: "detach",
-          description:
-            "Behavior when timeoutSeconds elapses while still running. 'detach' (default) returns a running checkpoint without interrupting the worker so you can call pi_wait(jobId) to extend; 'abort' sends a soft wrap-up steer then hard-aborts."
-        },
+        timeoutSeconds: TIMEOUT_SECONDS_SCHEMA,
+        onTimeout: ON_TIMEOUT_SCHEMA,
         transientRetries: {
           type: "integer",
           minimum: 0,
@@ -145,20 +149,8 @@ export const TOOL_DEFINITIONS = [
           minLength: 1,
           description: "The Pi jobId returned by pi_run or pi_status."
         },
-        timeoutSeconds: {
-          type: "integer",
-          minimum: 5,
-          maximum: 1680,
-          default: 600,
-          description: "Additional wait window in seconds (returns immediately upon completion)."
-        },
-        onTimeout: {
-          type: "string",
-          enum: ["detach", "abort"],
-          default: "detach",
-          description:
-            "'detach' (default) returns a fresh checkpoint while leaving the worker running; 'abort' sends a soft wrap-up steer then hard-aborts at the end of this slice."
-        }
+        timeoutSeconds: TIMEOUT_SECONDS_SCHEMA,
+        onTimeout: ON_TIMEOUT_SCHEMA
       }
     }
   },

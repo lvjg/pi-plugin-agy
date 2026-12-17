@@ -6,7 +6,9 @@ import process from "node:process";
 import { inspectPiSetup, resolvePiBin } from "./pi-env.mjs";
 import {
   PiRpcWorker,
+  buildSoftDeadlineNotice,
   computeLaunchProfileKey,
+  computeSoftDeadlineLeadMs,
   isTransientNetworkError,
   normalizeWorkerConfig
 } from "./pi-rpc-worker.mjs";
@@ -110,7 +112,7 @@ function mergeToolSummaries(base, delta) {
   return merged;
 }
 
-function formatFinalPayload(record, extra = {}) {
+function formatFinalPayload(record) {
   const status = record.status;
   const payload = {
     status,
@@ -124,8 +126,8 @@ function formatFinalPayload(record, extra = {}) {
     mode: record.mode,
     model: record.model ?? null,
     thinkingLevel: record.thinkingLevel ?? null,
-    reusedWarm: Boolean(extra.reusedWarm ?? record.reusedWarm),
-    coldResumed: Boolean(extra.coldResumed ?? record.coldResumed),
+    reusedWarm: Boolean(record.reusedWarm),
+    coldResumed: Boolean(record.coldResumed),
     durationMs: record.durationMs ?? null,
     warnings: Array.isArray(record.warnings) ? record.warnings : []
   };
@@ -426,12 +428,35 @@ export class PiJobManager {
     jobEntry.orphanTimer.unref?.();
   }
 
+  releaseLocks(heldSessionLocks, heldFileLocks) {
+    for (const sessionId of heldSessionLocks) {
+      this.busySessions.delete(sessionId);
+    }
+    for (const fileKey of heldFileLocks) {
+      this.busySessionFiles.delete(fileKey);
+    }
+  }
+
+  collectLiveSnapshot(jobEntry) {
+    const snap = jobEntry.worker.getActiveTurnSnapshot();
+    const recentEvents = snap
+      ? [...jobEntry.accumulatedRecentEvents, ...snap.recentEvents].slice(-30)
+      : jobEntry.accumulatedRecentEvents.length > 0
+        ? [...jobEntry.accumulatedRecentEvents]
+        : [...(jobEntry.record.recentEvents ?? [])];
+    return {
+      recentEvents,
+      toolSummary: mergeToolSummaries(jobEntry.accumulatedToolSummary, snap?.toolSummary),
+      touchedFiles: [...new Set([...jobEntry.accumulatedTouchedFiles, ...(snap?.touchedFiles ?? [])])],
+      warnings: [...new Set([...jobEntry.preWarnings, ...jobEntry.extraWarnings, ...(snap?.warnings ?? [])])]
+    };
+  }
+
   async abortJobEntry(jobEntry, { reason = "explicit", message = null, warning = null, graceMs = this.abortGraceMs } = {}) {
     if (!jobEntry.abortRequested) {
       jobEntry.abortRequested = true;
-      jobEntry.abortReason = reason;
       jobEntry.abortMessage = message;
-      if (warning) {
+      if (warning && !jobEntry.worker.isBusy) {
         jobEntry.extraWarnings.push(warning);
       }
       jobEntry.abortController.abort();
@@ -447,12 +472,8 @@ export class PiJobManager {
   }
 
   buildDetachedCheckpoint(jobEntry, waitedMs) {
-    const snap = jobEntry.worker.getActiveTurnSnapshot();
     const record = jobEntry.record;
-    const recentEvents = snap?.recentEvents ?? record.recentEvents ?? [];
-    const warnings = [...new Set([...jobEntry.preWarnings, ...jobEntry.extraWarnings, ...(snap?.warnings ?? [])])];
-    const toolSummary = mergeToolSummaries(jobEntry.accumulatedToolSummary, snap?.toolSummary);
-    const touchedFiles = [...new Set([...jobEntry.accumulatedTouchedFiles, ...(snap?.touchedFiles ?? [])])];
+    const liveSnap = this.collectLiveSnapshot(jobEntry);
 
     return {
       status: "running",
@@ -470,18 +491,58 @@ export class PiJobManager {
       coldResumed: record.coldResumed,
       elapsedMs: Date.now() - jobEntry.startedAtMs,
       waitedMs,
-      warnings,
-      lastEvents: recentEvents.slice(-MAX_LAST_EVENTS),
-      toolSummary,
-      touchedFiles,
+      warnings: liveSnap.warnings,
+      lastEvents: liveSnap.recentEvents.slice(-MAX_LAST_EVENTS),
+      toolSummary: liveSnap.toolSummary,
+      touchedFiles: liveSnap.touchedFiles,
       orphanAutoAbortSeconds: Math.round(this.orphanGraceMs / 1000),
       nextAction:
         "Worker is still actively running. Call pi_wait(jobId) to keep waiting without interruption, pi_steer(jobId, ...) to guide it, or pi_abort(jobId) to stop it."
     };
   }
 
+  async finalizeJob(jobEntry, fields, { allowWarmPark }) {
+    const { worker, record, config, preWarnings } = jobEntry;
+    const finishedAt = new Date().toISOString();
+
+    Object.assign(record, {
+      ...fields,
+      aborted: fields.status === "aborted",
+      toolSummary: jobEntry.accumulatedToolSummary,
+      touchedFiles: [...jobEntry.accumulatedTouchedFiles],
+      recentEvents: [...jobEntry.accumulatedRecentEvents],
+      warnings: [...new Set([...preWarnings, ...jobEntry.extraWarnings])],
+      durationMs: Date.now() - jobEntry.startedAtMs,
+      finishedAt,
+      updatedAt: finishedAt
+    });
+
+    const finalPayload = formatFinalPayload(record);
+    this.clearJobTimers(jobEntry);
+    this.activeJobs.delete(record.jobId);
+    this.stateStore.upsertJob(record);
+    this.rememberCompleted(record.jobId, finalPayload);
+
+    // Retain healthy workers for warm follow-up:
+    // - completed: full idleTtlMs (default 5m)
+    // - gracefully aborted or transient network failure (worker still alive): short abortedIdleTtlMs (default 90s)
+    if (allowWarmPark && worker.isAlive && !config.ephemeral) {
+      if (fields.status === "completed") {
+        this.parkWarmWorker(worker, { ttlMs: this.idleTtlMs });
+      } else if (fields.status === "aborted" || isTransientNetworkError(fields.error)) {
+        this.parkWarmWorker(worker, { ttlMs: this.abortedIdleTtlMs });
+      } else {
+        await worker.close().catch(() => {});
+      }
+    } else {
+      await worker.close().catch(() => {});
+    }
+
+    return finalPayload;
+  }
+
   async driveJobToCompletion(jobEntry, initialPrompt, { transientRetries }) {
-    const { worker, record, config, preWarnings, heldSessionLocks, heldFileLocks } = jobEntry;
+    const { worker, record, preWarnings, heldSessionLocks, heldFileLocks } = jobEntry;
 
     if (this.maxLifetimeMs > 0) {
       const maxSec = Math.max(1, Math.round(this.maxLifetimeMs / 1000));
@@ -502,7 +563,6 @@ export class PiJobManager {
     let currentPrompt = initialPrompt;
     let retriesRemaining = transientRetries;
     let lastResult = null;
-    let allRecentEvents = [];
 
     const persistProgress = () => {
       const nowMs = Date.now();
@@ -510,14 +570,11 @@ export class PiJobManager {
         return;
       }
       lastPersistMs = nowMs;
-      const snapshot = worker.getActiveTurnSnapshot();
-      if (!snapshot) {
-        return;
-      }
-      record.recentEvents = snapshot.recentEvents;
-      record.toolSummary = mergeToolSummaries(jobEntry.accumulatedToolSummary, snapshot.toolSummary);
-      record.touchedFiles = [...new Set([...jobEntry.accumulatedTouchedFiles, ...snapshot.touchedFiles])];
-      record.warnings = [...new Set([...preWarnings, ...jobEntry.extraWarnings, ...snapshot.warnings])];
+      const liveSnap = this.collectLiveSnapshot(jobEntry);
+      record.recentEvents = liveSnap.recentEvents;
+      record.toolSummary = liveSnap.toolSummary;
+      record.touchedFiles = liveSnap.touchedFiles;
+      record.warnings = liveSnap.warnings;
       record.updatedAt = new Date().toISOString();
       this.stateStore.upsertJob(record);
     };
@@ -541,7 +598,10 @@ export class PiJobManager {
             jobEntry.extraWarnings.push(w);
           }
         }
-        allRecentEvents = [...allRecentEvents, ...(result.recentEvents ?? [])].slice(-30);
+        jobEntry.accumulatedRecentEvents = [
+          ...jobEntry.accumulatedRecentEvents,
+          ...(result.recentEvents ?? [])
+        ].slice(-30);
         lastResult = result;
 
         // Cooldown retry once on transient upstream network errors if worker is healthy and lifetime allows.
@@ -563,12 +623,12 @@ export class PiJobManager {
         const cooldownSec = Math.max(1, Math.round(this.transientRetryCooldownMs / 1000));
         const retryWarning = `Transient upstream error (${result.error}); cooling down ${cooldownSec}s before retrying in the same Pi session.`;
         jobEntry.extraWarnings.push(retryWarning);
-        allRecentEvents = [
-          ...allRecentEvents,
+        jobEntry.accumulatedRecentEvents = [
+          ...jobEntry.accumulatedRecentEvents,
           { at: new Date().toISOString(), type: "transient_retry", summary: retryWarning }
         ].slice(-30);
-        record.warnings = [...preWarnings, ...jobEntry.extraWarnings];
-        record.recentEvents = allRecentEvents;
+        record.warnings = [...new Set([...preWarnings, ...jobEntry.extraWarnings])];
+        record.recentEvents = [...jobEntry.accumulatedRecentEvents];
         record.updatedAt = new Date().toISOString();
         this.stateStore.upsertJob(record);
 
@@ -585,7 +645,6 @@ export class PiJobManager {
         currentPrompt = TRANSIENT_RESUME_PROMPT;
       }
 
-      const finishedAt = new Date().toISOString();
       const finalStatus =
         jobEntry.abortRequested && lastResult?.status !== "completed"
           ? "aborted"
@@ -595,79 +654,31 @@ export class PiJobManager {
           ? lastResult?.error || jobEntry.abortMessage || "Turn was aborted."
           : lastResult?.error ?? null;
 
-      Object.assign(record, {
-        sessionId: lastResult?.sessionId ?? record.sessionId,
-        sessionFile: lastResult?.sessionFile ?? record.sessionFile,
-        model: lastResult?.model ?? record.model,
-        thinkingLevel: lastResult?.thinkingLevel ?? record.thinkingLevel,
-        status: finalStatus,
-        aborted: finalStatus === "aborted",
-        output: lastResult?.output ?? "",
-        error: finalError,
-        stats: lastResult?.stats ?? null,
-        toolSummary: jobEntry.accumulatedToolSummary,
-        touchedFiles: [...jobEntry.accumulatedTouchedFiles],
-        recentEvents: allRecentEvents,
-        warnings: [...preWarnings, ...jobEntry.extraWarnings],
-        durationMs: Date.now() - jobEntry.startedAtMs,
-        finishedAt,
-        updatedAt: finishedAt
-      });
-
-      const finalPayload = formatFinalPayload(record, {
-        reusedWarm: record.reusedWarm,
-        coldResumed: record.coldResumed
-      });
-
-      this.clearJobTimers(jobEntry);
-      this.activeJobs.delete(record.jobId);
-      this.stateStore.upsertJob(record);
-      this.rememberCompleted(record.jobId, finalPayload);
-
-      // Retain healthy workers for warm follow-up:
-      // - completed: full idleTtlMs (default 5m)
-      // - gracefully aborted or transient network failure (worker still alive): short abortedIdleTtlMs (default 90s)
-      if (worker.isAlive && !config.ephemeral) {
-        if (finalStatus === "completed") {
-          this.parkWarmWorker(worker, { ttlMs: this.idleTtlMs });
-        } else if (finalStatus === "aborted" || isTransientNetworkError(finalError)) {
-          this.parkWarmWorker(worker, { ttlMs: this.abortedIdleTtlMs });
-        } else {
-          await worker.close().catch(() => {});
-        }
-      } else {
-        await worker.close().catch(() => {});
-      }
-
-      return finalPayload;
+      return await this.finalizeJob(
+        jobEntry,
+        {
+          sessionId: lastResult?.sessionId ?? record.sessionId,
+          sessionFile: lastResult?.sessionFile ?? record.sessionFile,
+          model: lastResult?.model ?? record.model,
+          thinkingLevel: lastResult?.thinkingLevel ?? record.thinkingLevel,
+          status: finalStatus,
+          output: lastResult?.output ?? "",
+          error: finalError,
+          stats: lastResult?.stats ?? null
+        },
+        { allowWarmPark: true }
+      );
     } catch (err) {
-      const finishedAt = new Date().toISOString();
-      Object.assign(record, {
-        status: "failed",
-        aborted: false,
-        error: err instanceof Error ? err.message : String(err),
-        toolSummary: jobEntry.accumulatedToolSummary,
-        touchedFiles: [...jobEntry.accumulatedTouchedFiles],
-        recentEvents: allRecentEvents,
-        warnings: [...preWarnings, ...jobEntry.extraWarnings],
-        durationMs: Date.now() - jobEntry.startedAtMs,
-        finishedAt,
-        updatedAt: finishedAt
-      });
-      const finalPayload = formatFinalPayload(record);
-      this.clearJobTimers(jobEntry);
-      this.activeJobs.delete(record.jobId);
-      this.stateStore.upsertJob(record);
-      this.rememberCompleted(record.jobId, finalPayload);
-      await worker.close().catch(() => {});
-      return finalPayload;
+      return await this.finalizeJob(
+        jobEntry,
+        {
+          status: "failed",
+          error: err instanceof Error ? err.message : String(err)
+        },
+        { allowWarmPark: false }
+      );
     } finally {
-      for (const sessionId of heldSessionLocks) {
-        this.busySessions.delete(sessionId);
-      }
-      for (const fileKey of heldFileLocks) {
-        this.busySessionFiles.delete(fileKey);
-      }
+      this.releaseLocks(heldSessionLocks, heldFileLocks);
     }
   }
 
@@ -717,27 +728,17 @@ export class PiJobManager {
 
     if (!sliceResolved && timeoutMs > 0) {
       if (onTimeout === "abort") {
-        const effectiveSoftLeadMs =
-          typeof softDeadlineLeadMs === "number"
-            ? softDeadlineLeadMs
-            : typeof this.defaultSoftDeadlineLeadMs === "number"
-              ? this.defaultSoftDeadlineLeadMs
-              : timeoutMs >= 60_000
-                ? Math.min(75_000, Math.max(20_000, Math.round(timeoutMs * 0.12)))
-                : 0;
+        const effectiveSoftLeadMs = computeSoftDeadlineLeadMs(
+          timeoutMs,
+          softDeadlineLeadMs ?? this.defaultSoftDeadlineLeadMs
+        );
 
         if (effectiveSoftLeadMs > 0 && effectiveSoftLeadMs < timeoutMs) {
           softTimer = setTimeout(() => {
             if (!sliceResolved && this.activeJobs.has(jobEntry.record.jobId) && jobEntry.worker.isBusy) {
-              const remainSec = Math.max(1, Math.round(effectiveSoftLeadMs / 1000));
-              const softWarning = `Soft deadline notice sent (~${remainSec}s remaining); asked worker to summarize and wrap up.`;
-              jobEntry.extraWarnings.push(softWarning);
-              void jobEntry.worker
-                .steer(
-                  `[pi-bridge time budget] About ${remainSec}s remaining before hard timeout. Stop starting new explorations or edits; immediately summarize completed work, touched files, verification results, and remaining items so the caller can resume cleanly if needed.`,
-                  "steer"
-                )
-                .catch(() => {});
+              const { warning, steerMessage } = buildSoftDeadlineNotice(effectiveSoftLeadMs);
+              jobEntry.extraWarnings.push(warning);
+              void jobEntry.worker.steer(steerMessage, "steer").catch(() => {});
             }
           }, timeoutMs - effectiveSoftLeadMs);
           softTimer.unref?.();
@@ -887,15 +888,6 @@ export class PiJobManager {
       heldFileLocks.add(fileKey);
     };
 
-    const releaseStartupLocks = () => {
-      for (const sessionId of heldSessionLocks) {
-        this.busySessions.delete(sessionId);
-      }
-      for (const fileKey of heldFileLocks) {
-        this.busySessionFiles.delete(fileKey);
-      }
-    };
-
     const jobId = generateJobId();
     const createdAt = new Date().toISOString();
     let worker = null;
@@ -976,6 +968,7 @@ export class PiJobManager {
         extraWarnings: [],
         accumulatedToolSummary: {},
         accumulatedTouchedFiles: new Set(),
+        accumulatedRecentEvents: [],
         heldSessionLocks,
         heldFileLocks,
         startedAtMs: Date.now(),
@@ -983,7 +976,6 @@ export class PiJobManager {
         orphanTimer: null,
         maxLifetimeTimer: null,
         abortRequested: false,
-        abortReason: null,
         abortMessage: null,
         abortController: new AbortController(),
         donePromise: null
@@ -1011,7 +1003,7 @@ export class PiJobManager {
         if (worker) {
           await worker.close().catch(() => {});
         }
-        releaseStartupLocks();
+        this.releaseLocks(heldSessionLocks, heldFileLocks);
       }
       throw err;
     }
@@ -1057,13 +1049,10 @@ export class PiJobManager {
     if (jobId) {
       const live = this.activeJobs.get(jobId);
       if (live) {
-        const snap = live.worker.getActiveTurnSnapshot();
+        const liveSnap = this.collectLiveSnapshot(live);
         return {
           ...live.record,
-          recentEvents: snap?.recentEvents ?? live.record.recentEvents,
-          toolSummary: mergeToolSummaries(live.accumulatedToolSummary, snap?.toolSummary),
-          touchedFiles: [...new Set([...live.accumulatedTouchedFiles, ...(snap?.touchedFiles ?? [])])],
-          warnings: [...new Set([...live.preWarnings, ...live.extraWarnings, ...(snap?.warnings ?? [])])],
+          ...liveSnap,
           elapsedMs: Date.now() - live.startedAtMs,
           detached: live.waiterCount === 0,
           live: true,
@@ -1097,7 +1086,7 @@ export class PiJobManager {
     const jobs = sliced.map((job) => {
       const live = this.activeJobs.get(job.jobId);
       if (live) {
-        const snap = live.worker.getActiveTurnSnapshot();
+        const liveSnap = this.collectLiveSnapshot(live);
         return {
           jobId: live.record.jobId,
           sessionId: live.record.sessionId,
@@ -1111,8 +1100,8 @@ export class PiJobManager {
           createdAt: live.record.createdAt,
           updatedAt: live.record.updatedAt,
           elapsedMs: Date.now() - live.startedAtMs,
-          recentEvents: (snap?.recentEvents ?? live.record.recentEvents).slice(-5),
-          toolSummary: mergeToolSummaries(live.accumulatedToolSummary, snap?.toolSummary),
+          recentEvents: liveSnap.recentEvents.slice(-5),
+          toolSummary: liveSnap.toolSummary,
           live: true
         };
       }
@@ -1211,13 +1200,20 @@ export class PiJobManager {
       message: "Aborted via pi_abort."
     });
     if (active.donePromise) {
-      await Promise.race([
-        active.donePromise.catch(() => {}),
-        new Promise((resolve) => {
-          const t = setTimeout(resolve, 2_000);
-          t.unref?.();
-        })
-      ]);
+      let settleTimer = null;
+      try {
+        await Promise.race([
+          active.donePromise.catch(() => {}),
+          new Promise((resolve) => {
+            settleTimer = setTimeout(resolve, 2_000);
+            settleTimer.unref?.();
+          })
+        ]);
+      } finally {
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+        }
+      }
     }
     return {
       jobId,

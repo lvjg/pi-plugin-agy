@@ -219,6 +219,21 @@ function formatModelLabel(model) {
   return model.id ?? null;
 }
 
+export function computeSoftDeadlineLeadMs(timeoutMs, overrideLeadMs) {
+  if (typeof overrideLeadMs === "number") {
+    return overrideLeadMs;
+  }
+  return timeoutMs >= 60_000 ? Math.min(75_000, Math.max(20_000, Math.round(timeoutMs * 0.12))) : 0;
+}
+
+export function buildSoftDeadlineNotice(leadMs) {
+  const remainSec = Math.max(1, Math.round(leadMs / 1000));
+  return {
+    warning: `Soft deadline notice sent (~${remainSec}s remaining); asked worker to summarize and wrap up.`,
+    steerMessage: `[pi-bridge time budget] About ${remainSec}s remaining before hard timeout. Stop starting new explorations or edits; immediately summarize completed work, touched files, verification results, and remaining items so the caller can resume cleanly if needed.`
+  };
+}
+
 function defaultAbortReasonMessage(reason, timeoutMs) {
   switch (reason) {
     case "timeout":
@@ -227,12 +242,8 @@ function defaultAbortReasonMessage(reason, timeoutMs) {
       return "Aborted due to caller/MCP request cancellation.";
     case "explicit":
       return "Aborted via pi_abort.";
-    case "orphan_timeout":
-      return "Detached worker was not awaited before orphan grace expired and was auto-aborted.";
-    case "max_lifetime":
-      return "Worker exceeded maximum lifetime and was aborted.";
     default:
-      return null;
+      return "Turn was aborted.";
   }
 }
 
@@ -742,26 +753,42 @@ export class PiRpcWorker {
     const timeoutMs = options.timeoutMs ?? 0;
     const signal = options.signal;
 
+    const buildTurnResult = ({
+      status,
+      aborted = false,
+      abortedBy = null,
+      disposition = null,
+      error = null,
+      output = "",
+      stats = null,
+      snapshot = null
+    }) => ({
+      status,
+      aborted,
+      abortedBy,
+      disposition,
+      error,
+      output,
+      durationMs: Date.now() - startedAtMs,
+      sessionId: this.sessionId,
+      sessionFile: this.sessionFile,
+      model: formatModelLabel(this.state?.model),
+      thinkingLevel: this.state?.thinkingLevel ?? null,
+      stats,
+      toolSummary: snapshot?.toolSummary ?? {},
+      touchedFiles: snapshot?.touchedFiles ?? [],
+      recentEvents: snapshot?.recentEvents ?? [],
+      warnings: snapshot?.warnings ?? []
+    });
+
     // Fast-fail if already aborted before dispatching any RPC command or arming timers.
     if (signal?.aborted) {
-      return {
+      return buildTurnResult({
         status: "aborted",
         aborted: true,
         abortedBy: "signal",
-        disposition: null,
-        error: "Aborted before prompt was dispatched.",
-        output: "",
-        durationMs: Date.now() - startedAtMs,
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile,
-        model: formatModelLabel(this.state?.model),
-        thinkingLevel: this.state?.thinkingLevel ?? null,
-        stats: null,
-        toolSummary: {},
-        touchedFiles: [],
-        recentEvents: [],
-        warnings: []
-      };
+        error: "Aborted before prompt was dispatched."
+      });
     }
 
     let resolveSettled;
@@ -819,24 +846,13 @@ export class PiRpcWorker {
         markTurnSettled(settledResult);
       } else {
         if (timeoutMs > 0) {
-          const softLeadMs =
-            typeof options.softDeadlineLeadMs === "number"
-              ? options.softDeadlineLeadMs
-              : timeoutMs >= 60_000
-                ? Math.min(75_000, Math.max(20_000, Math.round(timeoutMs * 0.12)))
-                : 0;
-
+          const softLeadMs = computeSoftDeadlineLeadMs(timeoutMs, options.softDeadlineLeadMs);
           if (softLeadMs > 0 && softLeadMs < timeoutMs) {
             softTimer = setTimeout(() => {
               if (this.activeTurn === turn && !turn.settled) {
-                const remainSec = Math.max(1, Math.round(softLeadMs / 1000));
-                this.recordTurnWarning(
-                  `Soft deadline notice sent (~${remainSec}s remaining); asked worker to summarize and wrap up.`
-                );
-                void this.steer(
-                  `[pi-bridge time budget] About ${remainSec}s remaining before hard timeout. Stop starting new explorations or edits; immediately summarize completed work, touched files, verification results, and remaining items so the caller can resume cleanly if needed.`,
-                  "steer"
-                ).catch(() => {});
+                const { warning, steerMessage } = buildSoftDeadlineNotice(softLeadMs);
+                this.recordTurnWarning(warning);
+                void this.steer(steerMessage, "steer").catch(() => {});
               }
             }, timeoutMs - softLeadMs);
             softTimer.unref?.();
@@ -880,7 +896,6 @@ export class PiRpcWorker {
       const snapshot = this.getActiveTurnSnapshot();
       const lastStop = turn.lastAssistantStop;
       const abortedBy = turn.abortedBy;
-      const durationMs = Date.now() - startedAtMs;
 
       let status = "completed";
       let error = null;
@@ -902,49 +917,24 @@ export class PiRpcWorker {
         error = lastStop.errorMessage || "Model returned an error stopReason.";
       }
 
-      return {
+      return buildTurnResult({
         status,
         aborted,
         abortedBy,
         disposition,
         error,
         output: output ?? "",
-        durationMs,
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile,
-        model: formatModelLabel(this.state?.model),
-        thinkingLevel: this.state?.thinkingLevel ?? null,
         stats,
-        toolSummary: snapshot.toolSummary,
-        touchedFiles: snapshot.touchedFiles,
-        recentEvents: snapshot.recentEvents,
-        warnings: snapshot.warnings
-      };
+        snapshot
+      });
     } catch (err) {
-      const snapshot = this.getActiveTurnSnapshot() ?? {
-        toolSummary: {},
-        touchedFiles: [],
-        recentEvents: [],
-        warnings: []
-      };
-      return {
+      return buildTurnResult({
         status: turn.abortedBy ? "aborted" : "failed",
         aborted: Boolean(turn.abortedBy),
         abortedBy: turn.abortedBy,
-        disposition: null,
         error: turn.abortMessage || safeErrorMessage(err),
-        output: "",
-        durationMs: Date.now() - startedAtMs,
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile,
-        model: formatModelLabel(this.state?.model),
-        thinkingLevel: this.state?.thinkingLevel ?? null,
-        stats: null,
-        toolSummary: snapshot.toolSummary,
-        touchedFiles: snapshot.touchedFiles,
-        recentEvents: snapshot.recentEvents,
-        warnings: snapshot.warnings
-      };
+        snapshot: this.getActiveTurnSnapshot()
+      });
     } finally {
       if (softTimer) {
         clearTimeout(softTimer);
